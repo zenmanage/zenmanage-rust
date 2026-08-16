@@ -296,7 +296,11 @@ mod tests {
     fn evaluates_contains_operator() {
         let context = Context::single("user", "id", None::<String>)
             .add_attribute(Attribute::new("email", vec!["alice@example.com"]));
-        let rules = vec![rule_with_clause("email", "contains", serde_json::json!("example.com"))];
+        let rules = vec![rule_with_clause(
+            "email",
+            "contains",
+            serde_json::json!("example.com"),
+        )];
         let engine = RuleEngine;
 
         assert!(engine.evaluate(&rules, &context).is_some());
@@ -306,7 +310,11 @@ mod tests {
     fn evaluates_notcontains_operator() {
         let context = Context::single("user", "id", None::<String>)
             .add_attribute(Attribute::new("email", vec!["alice@example.com"]));
-        let rules = vec![rule_with_clause("email", "notcontains", serde_json::json!("other.com"))];
+        let rules = vec![rule_with_clause(
+            "email",
+            "notcontains",
+            serde_json::json!("other.com"),
+        )];
         let engine = RuleEngine;
 
         assert!(engine.evaluate(&rules, &context).is_some());
@@ -316,7 +324,11 @@ mod tests {
     fn evaluates_notstartswith_operator() {
         let context = Context::single("user", "id", None::<String>)
             .add_attribute(Attribute::new("email", vec!["alice@example.com"]));
-        let rules = vec![rule_with_clause("email", "notstartswith", serde_json::json!("admin"))];
+        let rules = vec![rule_with_clause(
+            "email",
+            "notstartswith",
+            serde_json::json!("admin"),
+        )];
         let engine = RuleEngine;
 
         assert!(engine.evaluate(&rules, &context).is_some());
@@ -326,7 +338,11 @@ mod tests {
     fn evaluates_notendswith_operator() {
         let context = Context::single("user", "id", None::<String>)
             .add_attribute(Attribute::new("email", vec!["alice@example.com"]));
-        let rules = vec![rule_with_clause("email", "notendswith", serde_json::json!(".org"))];
+        let rules = vec![rule_with_clause(
+            "email",
+            "notendswith",
+            serde_json::json!(".org"),
+        )];
         let engine = RuleEngine;
 
         assert!(engine.evaluate(&rules, &context).is_some());
@@ -369,10 +385,19 @@ mod tests {
     #[test]
     fn negative_operators_match_when_attribute_is_absent() {
         let engine = RuleEngine;
-        for op in &["notequal", "notin", "notcontains", "notstartswith", "notendswith"] {
+        for op in &[
+            "notequal",
+            "notin",
+            "notcontains",
+            "notstartswith",
+            "notendswith",
+        ] {
             let context = Context::single("user", "id", None::<String>);
             let rules = vec![rule_with_clause("missing", op, serde_json::json!("x"))];
-            assert!(engine.evaluate(&rules, &context).is_some(), "{op} should match absent attr");
+            assert!(
+                engine.evaluate(&rules, &context).is_some(),
+                "{op} should match absent attr"
+            );
         }
     }
 }
