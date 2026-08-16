@@ -75,21 +75,27 @@ impl FlagManager {
     ) -> Result<Flag> {
         self.ensure_rules_loaded().await?;
 
+        let default_value: Option<FlagValue> = default_value.map(Into::into);
+
         {
             let flags = self.flags.read().await;
             if let Some(found) = flags
                 .as_ref()
                 .and_then(|items| items.iter().find(|flag| flag.key() == key))
             {
+                let effective_default = self.resolve_effective_default(key, default_value.as_ref());
                 self.api_client
-                    .report_usage(key, self.usage_context().as_ref(), None)
+                    .report_usage(
+                        key,
+                        self.usage_context().as_ref(),
+                        effective_default.as_ref(),
+                    )
                     .await?;
                 return self.evaluate_flag(found.clone());
             }
         }
 
         if let Some(default_value) = default_value {
-            let default_value: FlagValue = default_value.into();
             self.api_client
                 .report_usage(key, self.usage_context().as_ref(), Some(&default_value))
                 .await?;
@@ -180,6 +186,18 @@ impl FlagManager {
         let mut data = flag.into_data();
         data.target = target;
         Flag::from_data(data)
+    }
+
+    /// Resolve the default value that would be used if this flag fell back,
+    /// prioritizing the inline parameter over a `DefaultsCollection` entry.
+    fn resolve_effective_default(
+        &self,
+        key: &str,
+        default_value: Option<&FlagValue>,
+    ) -> Option<FlagValue> {
+        default_value
+            .cloned()
+            .or_else(|| self.defaults.get(key).cloned())
     }
 
     fn usage_context(&self) -> Option<Context> {
@@ -375,7 +393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_usage_without_default_value_when_flag_found() {
+    async fn reports_usage_without_default_value_when_flag_found_and_no_default_given() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
             flags: vec![flag("new-dashboard", true)],
@@ -396,5 +414,83 @@ mod tests {
         let reported = api_client.last_reported().expect("usage reported");
         assert_eq!(reported.key, "new-dashboard");
         assert_eq!(reported.default_value, None);
+    }
+
+    #[tokio::test]
+    async fn reports_usage_with_inline_default_value_when_flag_found() {
+        let api_client = Arc::new(FakeApiClient::new(RulesResponse {
+            version: "1".to_owned(),
+            flags: vec![flag("new-dashboard", true)],
+        }));
+
+        let manager = FlagManager::new(
+            api_client.clone(),
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            Duration::from_secs(30),
+        );
+
+        manager
+            .single("new-dashboard", Some(false))
+            .await
+            .expect("flag");
+
+        let reported = api_client.last_reported().expect("usage reported");
+        assert_eq!(reported.key, "new-dashboard");
+        assert_eq!(reported.default_value, Some(FlagValue::Boolean(false)));
+    }
+
+    #[tokio::test]
+    async fn reports_usage_with_defaults_collection_value_when_flag_found() {
+        let api_client = Arc::new(FakeApiClient::new(RulesResponse {
+            version: "1".to_owned(),
+            flags: vec![flag("new-dashboard", true)],
+        }));
+
+        let defaults = DefaultsCollection::new().set("new-dashboard", FlagValue::Boolean(false));
+
+        let manager = FlagManager::new(
+            api_client.clone(),
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            Duration::from_secs(30),
+        )
+        .with_defaults(defaults);
+
+        manager
+            .single("new-dashboard", Option::<FlagValue>::None)
+            .await
+            .expect("flag");
+
+        let reported = api_client.last_reported().expect("usage reported");
+        assert_eq!(reported.key, "new-dashboard");
+        assert_eq!(reported.default_value, Some(FlagValue::Boolean(false)));
+    }
+
+    #[tokio::test]
+    async fn inline_default_takes_priority_over_defaults_collection_when_flag_found() {
+        let api_client = Arc::new(FakeApiClient::new(RulesResponse {
+            version: "1".to_owned(),
+            flags: vec![flag("new-dashboard", true)],
+        }));
+
+        let defaults = DefaultsCollection::new().set("new-dashboard", FlagValue::Boolean(false));
+
+        let manager = FlagManager::new(
+            api_client.clone(),
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            Duration::from_secs(30),
+        )
+        .with_defaults(defaults);
+
+        manager
+            .single("new-dashboard", Some(true))
+            .await
+            .expect("flag");
+
+        let reported = api_client.last_reported().expect("usage reported");
+        assert_eq!(reported.key, "new-dashboard");
+        assert_eq!(reported.default_value, Some(FlagValue::Boolean(true)));
     }
 }
