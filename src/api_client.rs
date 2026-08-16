@@ -19,7 +19,7 @@ pub trait RulesApiClient: Send + Sync {
     async fn get_rules(&self) -> Result<RulesResponse>;
     /// `default_value`, when present, is the fallback value the caller used
     /// because the flag couldn't be resolved from rules. It's sent as the
-    /// `X-Default-Value` header so it can be persisted and shown on the flag
+    /// `X-ZEN-DEFAULT-VALUE` header so it can be persisted and shown on the flag
     /// detail page.
     async fn report_usage(
         &self,
@@ -58,7 +58,7 @@ impl ApiClient {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(
-            "X-API-Key",
+            "X-ZEN-API-KEY",
             HeaderValue::from_str(environment_token).map_err(|error| {
                 ZenmanageError::Configuration(format!("invalid environment token header: {error}"))
             })?,
@@ -174,16 +174,16 @@ impl RulesApiClient for ApiClient {
 
         let mut headers = self.headers.clone();
 
-        if let Some(context) = context {
-            if Self::should_send_context(context) {
-                let encoded = serde_json::to_string(context)?;
-                headers.insert(
-                    "X-ZENMANAGE-CONTEXT",
-                    HeaderValue::from_str(&encoded).map_err(|error| {
-                        ZenmanageError::Configuration(format!("invalid context header: {error}"))
-                    })?,
-                );
-            }
+        if let Some(context) = context
+            && Self::should_send_context(context)
+        {
+            let encoded = serde_json::to_string(context)?;
+            headers.insert(
+                "X-ZEN-CONTEXT",
+                HeaderValue::from_str(&encoded).map_err(|error| {
+                    ZenmanageError::Configuration(format!("invalid context header: {error}"))
+                })?,
+            );
         }
 
         if let Some(default_value) = default_value {
@@ -193,7 +193,7 @@ impl RulesApiClient for ApiClient {
             if let Ok(encoded) = serde_json::to_string(&payload)
                 && let Ok(header_value) = HeaderValue::from_str(&encoded)
             {
-                headers.insert("X-Default-Value", header_value);
+                headers.insert("X-ZEN-DEFAULT-VALUE", header_value);
             }
         }
 
@@ -301,7 +301,7 @@ mod tests {
         let request = recv_request(rx, Duration::from_secs(2))
             .await
             .expect("timed out waiting for usage request");
-        assert!(request.contains("x-default-value: {\"new-ui\":true}"));
+        assert!(request.contains("x-zen-default-value: {\"new-ui\":true}"));
     }
 
     #[tokio::test]
@@ -318,7 +318,7 @@ mod tests {
         let request = recv_request(rx, Duration::from_secs(2))
             .await
             .expect("timed out waiting for usage request");
-        assert!(request.contains("x-default-value: {\"num-flag\":42.0}"));
+        assert!(request.contains("x-zen-default-value: {\"num-flag\":42.0}"));
     }
 
     #[tokio::test]
@@ -335,7 +335,7 @@ mod tests {
         let request = recv_request(rx, Duration::from_secs(2))
             .await
             .expect("timed out waiting for usage request");
-        assert!(!request.contains("x-default-value"));
+        assert!(!request.contains("x-zen-default-value"));
     }
 
     #[tokio::test]
@@ -353,8 +353,8 @@ mod tests {
         let request = recv_request(rx, Duration::from_secs(2))
             .await
             .expect("timed out waiting for usage request");
-        assert!(request.contains("x-default-value: {\"num-flag\":42.0}"));
-        assert!(request.contains("x-zenmanage-context:"));
+        assert!(request.contains("x-zen-default-value: {\"num-flag\":42.0}"));
+        assert!(request.contains("x-zen-context:"));
     }
 
     #[tokio::test]

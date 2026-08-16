@@ -94,7 +94,9 @@ impl<'de> serde::Deserialize<'de> for RuleCondition {
                         "operator" => operator = Some(map.next_value()?),
                         "value" => value = Some(map.next_value()?),
                         "selector" => selector = Some(map.next_value()?),
-                        "selector_subtype" => selector_subtype = map.next_value::<Option<String>>()?,
+                        "selector_subtype" => {
+                            selector_subtype = map.next_value::<Option<String>>()?
+                        }
                         "comparer" => comparer = Some(map.next_value()?),
                         "values" => values = Some(map.next_value()?),
                         _ => {
@@ -118,10 +120,8 @@ impl<'de> serde::Deserialize<'de> for RuleCondition {
                 }
 
                 // Legacy format: attribute/operator/value
-                let attribute =
-                    attribute.ok_or_else(|| de::Error::missing_field("attribute"))?;
-                let operator =
-                    operator.ok_or_else(|| de::Error::missing_field("operator"))?;
+                let attribute = attribute.ok_or_else(|| de::Error::missing_field("attribute"))?;
+                let operator = operator.ok_or_else(|| de::Error::missing_field("operator"))?;
                 Ok(RuleCondition {
                     attribute,
                     operator,
