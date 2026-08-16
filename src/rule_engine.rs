@@ -10,12 +10,12 @@ impl RuleEngine {
     }
 
     fn evaluate_rule(&self, rule: &Rule, context: &Context) -> bool {
-        if let Some(clauses) = &rule.clauses {
-            if !clauses.is_empty() {
-                return clauses
-                    .iter()
-                    .all(|clause| self.evaluate_clause(clause, context));
-            }
+        if let Some(clauses) = &rule.clauses
+            && !clauses.is_empty()
+        {
+            return clauses
+                .iter()
+                .all(|clause| self.evaluate_clause(clause, context));
         }
 
         if let Some(criteria) = &rule.criteria {

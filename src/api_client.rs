@@ -174,16 +174,16 @@ impl RulesApiClient for ApiClient {
 
         let mut headers = self.headers.clone();
 
-        if let Some(context) = context {
-            if Self::should_send_context(context) {
-                let encoded = serde_json::to_string(context)?;
-                headers.insert(
-                    "X-ZEN-CONTEXT",
-                    HeaderValue::from_str(&encoded).map_err(|error| {
-                        ZenmanageError::Configuration(format!("invalid context header: {error}"))
-                    })?,
-                );
-            }
+        if let Some(context) = context
+            && Self::should_send_context(context)
+        {
+            let encoded = serde_json::to_string(context)?;
+            headers.insert(
+                "X-ZEN-CONTEXT",
+                HeaderValue::from_str(&encoded).map_err(|error| {
+                    ZenmanageError::Configuration(format!("invalid context header: {error}"))
+                })?,
+            );
         }
 
         if let Some(default_value) = default_value {

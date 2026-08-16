@@ -82,10 +82,10 @@ impl ConfigBuilder {
             builder = builder.with_environment_token(token);
         }
 
-        if let Ok(ttl) = std::env::var("ZENMANAGE_CACHE_TTL") {
-            if let Ok(parsed) = ttl.parse::<u64>() {
-                builder = builder.with_cache_ttl(parsed);
-            }
+        if let Ok(ttl) = std::env::var("ZENMANAGE_CACHE_TTL")
+            && let Ok(parsed) = ttl.parse::<u64>()
+        {
+            builder = builder.with_cache_ttl(parsed);
         }
 
         if let Ok(backend) = std::env::var("ZENMANAGE_CACHE_BACKEND") {

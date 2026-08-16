@@ -61,11 +61,11 @@ impl FlagManager {
         let flags = self.flags.read().await;
         let rules = flags.as_ref().map(Vec::as_slice).unwrap_or(&[]);
 
-        Ok(rules
+        rules
             .iter()
             .cloned()
             .map(|flag| self.evaluate_flag(flag))
-            .collect::<Result<Vec<_>>>()?)
+            .collect::<Result<Vec<_>>>()
     }
 
     pub async fn single(
@@ -118,12 +118,12 @@ impl FlagManager {
             }
         }
 
-        if let Some(cached) = self.cache.get(CACHE_KEY).await? {
-            if let Ok(response) = serde_json::from_str::<crate::types::RulesResponse>(&cached) {
-                let mut write_guard = self.flags.write().await;
-                *write_guard = Some(response.flags.into_iter().map(Flag::from_data).collect());
-                return Ok(());
-            }
+        if let Some(cached) = self.cache.get(CACHE_KEY).await?
+            && let Ok(response) = serde_json::from_str::<crate::types::RulesResponse>(&cached)
+        {
+            let mut write_guard = self.flags.write().await;
+            *write_guard = Some(response.flags.into_iter().map(Flag::from_data).collect());
+            return Ok(());
         }
 
         self.load_rules_from_api().await
