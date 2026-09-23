@@ -40,6 +40,14 @@ pub enum FlagType {
     Boolean,
     String,
     Number,
+    /// Any flag type this SDK release doesn't know about yet (for example
+    /// `json`, served once the API starts returning it). Kept instead of
+    /// failing deserialization so one unrecognized flag in a rules payload
+    /// doesn't take the rest of the payload down with it; evaluation treats
+    /// a flag with this type like a missing flag and falls back to the
+    /// caller-provided default.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Context or segment rule target object.
@@ -193,4 +201,39 @@ pub struct MetadataResponse {
 pub struct MetadataData {
     pub cdn: String,
     pub path: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_flag_types_deserialize_to_their_variant() {
+        assert_eq!(
+            serde_json::from_str::<FlagType>("\"boolean\"").unwrap(),
+            FlagType::Boolean
+        );
+        assert_eq!(
+            serde_json::from_str::<FlagType>("\"string\"").unwrap(),
+            FlagType::String
+        );
+        assert_eq!(
+            serde_json::from_str::<FlagType>("\"number\"").unwrap(),
+            FlagType::Number
+        );
+    }
+
+    #[test]
+    fn unrecognized_flag_type_deserializes_to_unknown_instead_of_erroring() {
+        // Represents a `json` flag type served before this SDK release
+        // understands it, and any other future type this release predates.
+        assert_eq!(
+            serde_json::from_str::<FlagType>("\"json\"").unwrap(),
+            FlagType::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<FlagType>("\"some-future-type\"").unwrap(),
+            FlagType::Unknown
+        );
+    }
 }
