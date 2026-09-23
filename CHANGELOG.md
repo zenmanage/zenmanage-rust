@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Renamed request headers to use a consistent `X-ZEN-` prefix: `X-API-Key` → `X-ZEN-API-KEY`, `X-ZENMANAGE-CONTEXT` → `X-ZEN-CONTEXT`, and `X-Default-Value` → `X-ZEN-DEFAULT-VALUE`.
 
+### Fixed
+
+- A rules payload containing a flag of an unrecognized `type` (e.g. a future `json` flag) no longer fails to parse. The unrecognized flag is skipped with a one-time log, evaluation falls back to the caller-provided default for it, and every other flag in the payload still evaluates normally.
+
 ## 0.1.0 - 2026-05-08
 
 - Initial Rust SDK release
