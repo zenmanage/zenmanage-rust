@@ -23,5 +23,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let number_flag = sdk.flags().single("max-items", Some(100)).await?;
     println!("max-items: {}", number_flag.as_number());
 
+    let json_flag = sdk
+        .flags()
+        .single(
+            "feature-config",
+            Some(serde_json::json!({"limit": 5, "beta_enabled": true})),
+        )
+        .await?;
+    println!("feature-config: {}", json_flag.as_json());
+
     Ok(())
 }

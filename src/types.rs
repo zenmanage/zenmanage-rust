@@ -9,6 +9,8 @@ pub struct PrimitiveValue {
     pub string: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json: Option<serde_json::Value>,
 }
 
 /// A value wrapper used in targets and rule values.
@@ -40,12 +42,13 @@ pub enum FlagType {
     Boolean,
     String,
     Number,
-    /// Any flag type this SDK release doesn't know about yet (for example
-    /// `json`, served once the API starts returning it). Kept instead of
-    /// failing deserialization so one unrecognized flag in a rules payload
-    /// doesn't take the rest of the payload down with it; evaluation treats
-    /// a flag with this type like a missing flag and falls back to the
-    /// caller-provided default.
+    Json,
+    /// Any flag type this SDK release doesn't know about yet (for example a
+    /// future type served before this SDK release understands it). Kept
+    /// instead of failing deserialization so one unrecognized flag in a
+    /// rules payload doesn't take the rest of the payload down with it;
+    /// evaluation treats a flag with this type like a missing flag and
+    /// falls back to the caller-provided default.
     #[serde(other)]
     Unknown,
 }
@@ -221,19 +224,31 @@ mod tests {
             serde_json::from_str::<FlagType>("\"number\"").unwrap(),
             FlagType::Number
         );
+        assert_eq!(
+            serde_json::from_str::<FlagType>("\"json\"").unwrap(),
+            FlagType::Json
+        );
     }
 
     #[test]
     fn unrecognized_flag_type_deserializes_to_unknown_instead_of_erroring() {
-        // Represents a `json` flag type served before this SDK release
-        // understands it, and any other future type this release predates.
-        assert_eq!(
-            serde_json::from_str::<FlagType>("\"json\"").unwrap(),
-            FlagType::Unknown
-        );
+        // Represents any future type this SDK release predates.
         assert_eq!(
             serde_json::from_str::<FlagType>("\"some-future-type\"").unwrap(),
             FlagType::Unknown
         );
+    }
+
+    #[test]
+    fn primitive_value_with_json_field_round_trips() {
+        let value: PrimitiveValue =
+            serde_json::from_str(r#"{"json": {"limit": 5, "flags": [1, 2]}}"#).unwrap();
+        assert_eq!(
+            value.json,
+            Some(serde_json::json!({"limit": 5, "flags": [1, 2]}))
+        );
+        assert_eq!(value.boolean, None);
+        assert_eq!(value.string, None);
+        assert_eq!(value.number, None);
     }
 }
