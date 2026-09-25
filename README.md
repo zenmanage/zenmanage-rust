@@ -54,6 +54,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Cache backends: memory, filesystem, null, or custom
 - Optional integrations for Axum, Actix Web, Rocket
 
+## Value Types & Cross-Type Coercion
+
+A flag's `type` is one of `boolean`, `string`, `number`, or `json`. Each type has a matching accessor (`as_bool()`, `as_string()`, `as_number()`, `as_json()`), plus `is_enabled()` for boolean flags specifically. This mirrors the reference behavior shared across the Zenmanage SDK fleet, so the rules below are intentionally exact -- not just "reasonable defaults."
+
+**`as_json()`** returns the decoded value as a `serde_json::Value`. Both JSON objects (`{"a": 1}`) and JSON arrays (`[1, 2, 3]`) are valid decoded shapes.
+
+**Calling the "wrong" accessor for a flag's type never panics or errors.** Each accessor only recognizes its own value wrapper (`{"boolean": ...}`, `{"string": ...}`, `{"number": ...}`, `{"json": ...}`) and falls back to a safe zero value for every other type -- it never attempts a lossy conversion between types:
+
+| Called on →<br>Flag type ↓ | `as_bool()` | `as_string()` | `as_number()` | `as_json()` |
+|---|---|---|---|---|
+| `boolean` | the bool | `""` | `0` | `Value::Null` |
+| `string` | `true` | the string | `0` | `Value::Null` |
+| `number` | `true` | `""` | the number | `Value::Null` |
+| `json` | `true` | `""` | `0` | the decoded value |
+
+**`as_bool()` returns `true` for every non-boolean type, regardless of the underlying value** (including a `number` flag set to `0`, or a `json` flag whose decoded value is falsy in other languages). Use `is_enabled()`, not `as_bool()`, when you specifically mean "is this boolean flag on" -- `is_enabled()` returns `false` outright for any non-boolean flag instead.
+
+**Default values** passed to `single(key, default)` or `DefaultsCollection` are typed from the Rust value passed in: a `bool` becomes a `boolean`-typed flag, a `String`/`&str` becomes `string`, numeric types become `number`, and a `serde_json::Value` becomes `json` when it's an object or array (or `null`) -- not a stringified fallback. A `serde_json::Value` default that happens to be a scalar (`Value::Bool`, `Value::Number`, `Value::String`) resolves to the matching primitive type instead.
+
+```rust
+let theme = sdk
+    .flags()
+    .single("theme-config", Some(serde_json::json!({"mode": "light", "accent": "#4f46e5"})))
+    .await?;
+
+println!("{}", theme.as_json());
+```
+
 ## Configuration
 
 Use `ConfigBuilder`:

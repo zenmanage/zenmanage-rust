@@ -251,6 +251,7 @@ mod tests {
                     boolean: Some(true),
                     string: None,
                     number: None,
+                    json: None,
                 },
             },
         }

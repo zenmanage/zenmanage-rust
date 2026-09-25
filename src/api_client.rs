@@ -34,6 +34,7 @@ fn flag_value_to_json(value: &FlagValue) -> serde_json::Value {
         FlagValue::Boolean(value) => serde_json::Value::Bool(*value),
         FlagValue::String(value) => serde_json::Value::String(value.clone()),
         FlagValue::Number(value) => serde_json::json!(value),
+        FlagValue::Json(value) => value.clone(),
     }
 }
 
@@ -258,6 +259,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn flag_value_to_json_converts_json_object() {
+        let payload = serde_json::json!({"limit": 5, "enabled": true});
+        assert_eq!(
+            flag_value_to_json(&FlagValue::Json(payload.clone())),
+            payload
+        );
+    }
+
+    #[test]
+    fn flag_value_to_json_converts_json_array() {
+        let payload = serde_json::json!([1, 2, 3]);
+        assert_eq!(
+            flag_value_to_json(&FlagValue::Json(payload.clone())),
+            payload
+        );
+    }
+
     /// Starts a minimal raw TCP server that captures the first request it
     /// receives and returns it over a channel. No mocking crate needed.
     fn capture_one_request() -> (String, mpsc::Receiver<String>) {
@@ -319,6 +338,27 @@ mod tests {
             .await
             .expect("timed out waiting for usage request");
         assert!(request.contains("x-zen-default-value: {\"num-flag\":42.0}"));
+    }
+
+    #[tokio::test]
+    async fn report_usage_sends_json_default_value_header() {
+        let (endpoint, rx) = capture_one_request();
+        let client = ApiClient::new("srv_test", &endpoint, true, "zenmanage-rust", "0.1.0")
+            .expect("build client");
+
+        client
+            .report_usage(
+                "config-flag",
+                None,
+                Some(&FlagValue::Json(serde_json::json!({"limit": 5}))),
+            )
+            .await
+            .expect("report usage");
+
+        let request = recv_request(rx, Duration::from_secs(2))
+            .await
+            .expect("timed out waiting for usage request");
+        assert!(request.contains("x-zen-default-value: {\"config-flag\":{\"limit\":5}}"));
     }
 
     #[tokio::test]

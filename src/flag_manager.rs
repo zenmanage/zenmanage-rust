@@ -147,10 +147,10 @@ impl FlagManager {
     }
 
     /// Converts flag payloads into evaluable `Flag`s, dropping any whose
-    /// `type` this SDK release doesn't recognize (e.g. a `json` flag served
-    /// before this SDK understands it). Each dropped flag is logged once so
-    /// it isn't silently swallowed; callers still get their default value
-    /// through the normal "flag not found" fallback in `single`.
+    /// `type` this SDK release doesn't recognize (e.g. a future flag type
+    /// served before this SDK understands it). Each dropped flag is logged
+    /// once so it isn't silently swallowed; callers still get their default
+    /// value through the normal "flag not found" fallback in `single`.
     fn known_flags(flags: Vec<FlagData>) -> Vec<Flag> {
         flags
             .into_iter()
@@ -310,6 +310,7 @@ mod tests {
                         boolean: Some(enabled),
                         string: None,
                         number: None,
+                        json: None,
                     },
                 },
             },
@@ -519,9 +520,89 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_flag_type_in_payload_does_not_fail_the_whole_payload() {
-        // Mirrors the wire payload the CDN will start sending once `json`
-        // flags exist: normal boolean/string flags alongside one flag whose
-        // `type` this SDK release doesn't recognize yet.
+        // Mirrors the wire payload the CDN will send for a flag type this
+        // SDK release predates: normal boolean/string flags alongside one
+        // flag whose `type` this SDK release doesn't recognize yet.
+        let raw_payload = r#"{
+            "version": "1",
+            "flags": [
+                {
+                    "version": "1",
+                    "type": "boolean",
+                    "key": "new-dashboard",
+                    "name": "new-dashboard",
+                    "target": {
+                        "value": { "value": { "boolean": true } }
+                    },
+                    "rules": []
+                },
+                {
+                    "version": "1",
+                    "type": "string",
+                    "key": "welcome-message",
+                    "name": "welcome-message",
+                    "target": {
+                        "value": { "value": { "string": "hello" } }
+                    },
+                    "rules": []
+                },
+                {
+                    "version": "1",
+                    "type": "some-future-type",
+                    "key": "feature-config",
+                    "name": "feature-config",
+                    "target": {
+                        "value": { "value": { "future": {"limit": 5, "enabled": true} } }
+                    },
+                    "rules": []
+                }
+            ]
+        }"#;
+
+        let response: RulesResponse = serde_json::from_str(raw_payload)
+            .expect("a payload containing one unknown flag type must not fail the whole parse");
+
+        let api_client = Arc::new(FakeApiClient::new(response));
+
+        let manager = FlagManager::new(
+            api_client,
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            Duration::from_secs(30),
+        );
+
+        // Known flags alongside the unrecognized one still evaluate normally.
+        let boolean_flag = manager
+            .single("new-dashboard", Option::<FlagValue>::None)
+            .await
+            .expect("boolean flag");
+        assert!(boolean_flag.is_enabled());
+
+        let string_flag = manager
+            .single("welcome-message", Option::<FlagValue>::None)
+            .await
+            .expect("string flag");
+        assert_eq!(string_flag.as_string(), "hello");
+
+        // The unrecognized-typed flag falls back to the caller's default instead of erroring.
+        let unknown_type_flag = manager
+            .single("feature-config", Some("fallback"))
+            .await
+            .expect("unknown-typed flag should fall back to the default, not error");
+        assert_eq!(unknown_type_flag.as_string(), "fallback");
+
+        // It's also excluded from `all()` rather than surfacing as a bogus value.
+        let all_flags = manager.all().await.expect("all flags");
+        assert!(!all_flags.iter().any(|flag| flag.key() == "feature-config"));
+        assert_eq!(all_flags.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn json_flag_in_payload_parses_and_evaluates_normally() {
+        // A `json`-typed flag is now a fully recognized type (unlike the
+        // still-unknown-type case above): it must parse, stay out of the
+        // "unknown, fall back to default" path, and evaluate to its decoded
+        // value alongside ordinary boolean/string flags in the same payload.
         let raw_payload = r#"{
             "version": "1",
             "flags": [
@@ -559,7 +640,7 @@ mod tests {
         }"#;
 
         let response: RulesResponse = serde_json::from_str(raw_payload)
-            .expect("a payload containing one unknown flag type must not fail the whole parse");
+            .expect("a payload containing a json-typed flag must parse");
 
         let api_client = Arc::new(FakeApiClient::new(response));
 
@@ -570,7 +651,6 @@ mod tests {
             Duration::from_secs(30),
         );
 
-        // Known flags alongside the unrecognized one still evaluate normally.
         let boolean_flag = manager
             .single("new-dashboard", Option::<FlagValue>::None)
             .await
@@ -583,16 +663,49 @@ mod tests {
             .expect("string flag");
         assert_eq!(string_flag.as_string(), "hello");
 
-        // The json-typed flag falls back to the caller's default instead of erroring.
+        // The json-typed flag resolves to its own decoded value, not the caller's default.
         let json_flag = manager
             .single("feature-config", Some("fallback"))
             .await
-            .expect("json flag should fall back to the default, not error");
-        assert_eq!(json_flag.as_string(), "fallback");
+            .expect("json flag");
+        assert_eq!(
+            json_flag.as_json(),
+            serde_json::json!({"limit": 5, "enabled": true})
+        );
 
-        // It's also excluded from `all()` rather than surfacing as a bogus value.
+        // It's included in `all()` like any other recognized flag type.
         let all_flags = manager.all().await.expect("all flags");
-        assert!(!all_flags.iter().any(|flag| flag.key() == "feature-config"));
-        assert_eq!(all_flags.len(), 2);
+        assert!(all_flags.iter().any(|flag| flag.key() == "feature-config"));
+        assert_eq!(all_flags.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn json_default_is_reported_and_returned_when_flag_missing() {
+        let api_client = Arc::new(FakeApiClient::new(RulesResponse {
+            version: "1".to_owned(),
+            flags: vec![],
+        }));
+
+        let manager = FlagManager::new(
+            api_client.clone(),
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            Duration::from_secs(30),
+        );
+
+        let default_payload = serde_json::json!({"mode": "dark"});
+        let flag = manager
+            .single("theme-config", Some(default_payload.clone()))
+            .await
+            .expect("default flag");
+
+        assert_eq!(flag.as_json(), default_payload);
+
+        let reported = api_client.last_reported().expect("usage reported");
+        assert_eq!(reported.key, "theme-config");
+        assert_eq!(
+            reported.default_value,
+            Some(FlagValue::Json(default_payload))
+        );
     }
 }
