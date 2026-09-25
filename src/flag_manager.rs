@@ -73,7 +73,7 @@ impl FlagManager {
         key: &str,
         default_value: Option<impl Into<FlagValue>>,
     ) -> Result<Flag> {
-        self.ensure_rules_loaded().await?;
+        self.load_flags_or_fall_back_to_defaults().await;
 
         let default_value: Option<FlagValue> = default_value.map(Into::into);
 
@@ -114,6 +114,23 @@ impl FlagManager {
 
     pub async fn refresh_rules(&self) -> Result<()> {
         self.load_rules_from_api().await
+    }
+
+    /// Ensure rules are loaded, falling back to treating them as absent (so
+    /// callers fall through to their own default handling) if rule-loading
+    /// fails outright — e.g. the environment is unreachable or invalid.
+    ///
+    /// Unlike `ensure_rules_loaded`, this never surfaces the load error to
+    /// the caller. It exists specifically for `single()`, which must still
+    /// serve a caller-provided default even when rules can't be loaded.
+    /// `refresh_rules()` intentionally does not use this — an explicit
+    /// refresh should still surface its own failure.
+    async fn load_flags_or_fall_back_to_defaults(&self) {
+        if let Err(err) = self.ensure_rules_loaded().await {
+            log::warn!(
+                "zenmanage: failed to load rules, falling back to configured defaults: {err}"
+            );
+        }
     }
 
     async fn ensure_rules_loaded(&self) -> Result<()> {
@@ -277,6 +294,42 @@ mod tests {
     impl RulesApiClient for FakeApiClient {
         async fn get_rules(&self) -> Result<RulesResponse> {
             Ok(self.response.clone())
+        }
+
+        async fn report_usage(
+            &self,
+            key: &str,
+            _context: Option<&Context>,
+            default_value: Option<&FlagValue>,
+        ) -> Result<()> {
+            *self.last_reported.lock().unwrap() = Some(LastReportedUsage {
+                key: key.to_owned(),
+                default_value: default_value.cloned(),
+            });
+            Ok(())
+        }
+    }
+
+    /// Simulates an unreachable/invalid environment: every rules fetch fails.
+    /// `report_usage` still succeeds so tests can assert on what was reported.
+    #[derive(Debug, Default)]
+    struct FailingApiClient {
+        last_reported: Mutex<Option<LastReportedUsage>>,
+    }
+
+    impl FailingApiClient {
+        fn last_reported(&self) -> Option<LastReportedUsage> {
+            self.last_reported.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl RulesApiClient for FailingApiClient {
+        async fn get_rules(&self) -> Result<RulesResponse> {
+            Err(ZenmanageError::FetchRules {
+                message: "could not resolve host".to_owned(),
+                status_code: None,
+            })
         }
 
         async fn report_usage(
@@ -707,5 +760,86 @@ mod tests {
             reported.default_value,
             Some(FlagValue::Json(default_payload))
         );
+    }
+
+    #[tokio::test]
+    async fn single_falls_back_to_inline_default_when_rules_load_fails() {
+        // Regression test for ZEN-1748: a client on an unreachable/invalid
+        // environment must still serve the caller-provided default instead
+        // of returning the rules-load error.
+        let api_client = Arc::new(FailingApiClient::default());
+
+        let manager = FlagManager::new(
+            api_client.clone(),
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            Duration::from_secs(30),
+        );
+
+        let flag = manager
+            .single("parity-missing-json-inline-default", Some(true))
+            .await
+            .expect("single() must fall back to the default, not error, when rules fail to load");
+        assert!(flag.is_enabled());
+
+        let reported = api_client.last_reported().expect("usage reported");
+        assert_eq!(reported.key, "parity-missing-json-inline-default");
+        assert_eq!(reported.default_value, Some(FlagValue::Boolean(true)));
+    }
+
+    #[tokio::test]
+    async fn single_falls_back_to_defaults_collection_when_rules_load_fails() {
+        let api_client = Arc::new(FailingApiClient::default());
+
+        let defaults =
+            DefaultsCollection::new().set("missing", FlagValue::String("fallback".to_owned()));
+
+        let manager = FlagManager::new(
+            api_client,
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            Duration::from_secs(30),
+        )
+        .with_defaults(defaults);
+
+        let flag = manager
+            .single("missing", Option::<FlagValue>::None)
+            .await
+            .expect("single() must fall back to the defaults collection when rules fail to load");
+        assert_eq!(flag.as_string(), "fallback");
+    }
+
+    #[tokio::test]
+    async fn single_still_errors_when_rules_load_fails_and_no_default_available() {
+        let api_client = Arc::new(FailingApiClient::default());
+
+        let manager = FlagManager::new(
+            api_client,
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            Duration::from_secs(30),
+        );
+
+        let result = manager.single("missing", Option::<FlagValue>::None).await;
+        assert!(
+            result.is_err(),
+            "with no default available at all, single() should still surface an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_rules_still_surfaces_its_own_failure() {
+        // Explicit refreshes must keep surfacing their own failure — only
+        // single()'s implicit load falls back silently to defaults.
+        let api_client = Arc::new(FailingApiClient::default());
+
+        let manager = FlagManager::new(
+            api_client,
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            Duration::from_secs(30),
+        );
+
+        assert!(manager.refresh_rules().await.is_err());
     }
 }

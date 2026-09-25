@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `FlagManager::single()` no longer returns an error when the environment is unreachable or invalid. Previously, a failed rules load propagated straight to the caller instead of falling through to the effective default (inline argument or `DefaultsCollection` entry), unlike the reference PHP SDK and the dotnet/flutter SDKs. Explicit `refresh_rules()` calls still surface their own failure. (ZEN-1748)
+
 ## 0.2.0 - 2026-09-25
 
 ### Added
