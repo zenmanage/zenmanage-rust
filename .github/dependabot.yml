@@ -4,3 +4,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+
+  - package-ecosystem: "cargo" # Keep Cargo dependencies up to date
+    directory: "/"
+    schedule:
+      interval: "weekly"
