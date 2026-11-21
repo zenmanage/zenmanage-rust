@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.3.0 - 2026-11-21
+
 ### Changed
 
+- **Breaking:** upgraded `reqwest` from 0.12 to 0.13. `Error::Network` wraps a `reqwest::Error`, so code that names or matches that type must use `reqwest` 0.13 as well. The TLS backend is now selected with reqwest's `rustls` feature (it was `rustls-tls` in 0.12); nothing changes for users of this crate.
 - Pinned GitHub Actions to commit SHAs and enabled Dependabot updates for them. No SDK behavior changes.
 
 ### Fixed
