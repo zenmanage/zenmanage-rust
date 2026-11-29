@@ -48,5 +48,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("Null cache configured.");
 
+    // Sends the last usage reports before the program exits.
+    for sdk in [memory_sdk, filesystem_sdk, null_sdk] {
+        sdk.flags().flush_usage().await;
+    }
+
     Ok(())
 }

@@ -7,7 +7,8 @@ use super::{CacheBackend, CacheFuture};
 #[derive(Clone, Debug)]
 struct CacheEntry {
     value: String,
-    expires_at: std::time::Instant,
+    /// `None` when the TTL is too large to ever pass.
+    expires_at: Option<std::time::Instant>,
 }
 
 /// In-memory cache backend suitable for most server runtimes.
@@ -17,6 +18,7 @@ pub struct MemoryCache {
 }
 
 impl MemoryCache {
+    /// An empty cache.
     pub fn new() -> Self {
         Self::default()
     }
@@ -29,8 +31,8 @@ impl CacheBackend for MemoryCache {
 
             let expired = store
                 .get(key)
-                .map(|entry| std::time::Instant::now() >= entry.expires_at)
-                .unwrap_or(false);
+                .and_then(|entry| entry.expires_at)
+                .is_some_and(|expires_at| std::time::Instant::now() >= expires_at);
 
             if expired {
                 store.remove(key);
@@ -45,7 +47,7 @@ impl CacheBackend for MemoryCache {
         Box::pin(async move {
             let entry = CacheEntry {
                 value,
-                expires_at: std::time::Instant::now() + ttl,
+                expires_at: std::time::Instant::now().checked_add(ttl),
             };
 
             self.store.write().await.insert(key.to_owned(), entry);

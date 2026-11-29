@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -15,15 +18,22 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          components: clippy, rustfmt
+          components: clippy, rustfmt, llvm-tools-preview
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov
 
       - name: Format check
         run: cargo fmt --check
 
-      - name: Clippy
-        run: cargo clippy -- -D warnings
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Test (default features)
         run: cargo test
@@ -39,3 +49,26 @@ jobs:
 
       - name: Build rocket feature
         run: cargo build --features rocket
+
+      - name: Coverage
+        run: cargo llvm-cov --all-features --fail-under-lines 90
+
+      - name: Docs
+        run: cargo doc --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Check the version has a changelog entry
+        run: ./scripts/release.sh notes
+
+      - name: Package dry run
+        run: cargo publish --dry-run
+
+      - name: Install the minimum supported Rust version
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.88.0'
+
+      # Keep in step with `rust-version` in Cargo.toml.
+      - name: Check the minimum supported Rust version
+        run: cargo +1.88.0 check --all-features --all-targets

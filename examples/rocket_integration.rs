@@ -4,12 +4,17 @@ use std::sync::Arc;
 #[cfg(feature = "rocket")]
 use rocket::{Build, Rocket, State, get, routes};
 #[cfg(feature = "rocket")]
-use zenmanage::{ConfigBuilder, Zenmanage, integrations::rocket::manage_sdk};
+use zenmanage::{ConfigBuilder, Context, Zenmanage, integrations::rocket::manage_sdk};
 
 #[cfg(feature = "rocket")]
-#[get("/")]
-async fn index(sdk: &State<Arc<Zenmanage>>) -> String {
-    match sdk.flags().single("example-flag", Some(false)).await {
+#[get("/?<user>")]
+async fn index(sdk: &State<Arc<Zenmanage>>, user: Option<String>) -> String {
+    // Take the user from your own authentication; a query parameter keeps the
+    // example short.
+    let context = Context::single("user", user.unwrap_or_default(), None::<String>);
+    let flags = sdk.flags().with_context(context);
+
+    match flags.single("example-flag", Some(false)).await {
         Ok(flag) => format!("feature enabled: {}", flag.is_enabled()),
         Err(error) => format!("error: {error}"),
     }

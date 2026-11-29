@@ -16,6 +16,11 @@ pub struct Zenmanage {
 }
 
 impl Zenmanage {
+    /// Creates the SDK.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the configuration can't be turned into HTTP headers or a URL.
     pub fn new(config: Config) -> Result<Self> {
         let cache = Self::create_cache(&config);
 
@@ -37,6 +42,9 @@ impl Zenmanage {
         Ok(Self { flag_manager })
     }
 
+    /// A flag manager. Every manager shares the same loaded rules, so call this
+    /// as often as you like, then scope it with
+    /// [`with_context`](FlagManager::with_context).
     pub fn flags(&self) -> FlagManager {
         self.flag_manager.clone()
     }

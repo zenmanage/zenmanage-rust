@@ -32,5 +32,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("feature-config: {}", json_flag.as_json());
 
+    // Sends the last usage reports before the program exits.
+    sdk.flags().flush_usage().await;
+
     Ok(())
 }

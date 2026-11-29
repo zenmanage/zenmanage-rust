@@ -23,5 +23,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     println!("new-ui default enabled: {}", flag.is_enabled());
+    // Sends the last usage reports before the program exits.
+    sdk.flags().flush_usage().await;
+
     Ok(())
 }

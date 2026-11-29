@@ -1,15 +1,25 @@
 #[cfg(feature = "actix")]
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[cfg(feature = "actix")]
 use actix_web::{App, HttpResponse, HttpServer, Responder, get, web};
 #[cfg(feature = "actix")]
-use zenmanage::{ConfigBuilder, Zenmanage, integrations::actix::app_data};
+use zenmanage::{ConfigBuilder, Context, Zenmanage, integrations::actix::app_data};
 
 #[cfg(feature = "actix")]
 #[get("/")]
-async fn index(sdk: web::Data<Arc<Zenmanage>>) -> impl Responder {
-    match sdk.flags().single("example-flag", Some(false)).await {
+async fn index(
+    sdk: web::Data<Arc<Zenmanage>>,
+    params: web::Query<HashMap<String, String>>,
+) -> impl Responder {
+    // Take the user from your own authentication; a query parameter keeps the
+    // example short.
+    let user = params.get("user").cloned().unwrap_or_default();
+    let flags = sdk
+        .flags()
+        .with_context(Context::single("user", user, None::<String>));
+
+    match flags.single("example-flag", Some(false)).await {
         Ok(flag) => HttpResponse::Ok().body(format!("feature enabled: {}", flag.is_enabled())),
         Err(error) => HttpResponse::InternalServerError().body(error.to_string()),
     }
