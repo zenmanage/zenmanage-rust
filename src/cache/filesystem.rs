@@ -7,6 +7,7 @@ use crate::errors::ZenmanageError;
 
 use super::{CacheBackend, CacheFuture};
 
+/// Cache backend that keeps each entry in a file, so it survives a restart.
 #[derive(Clone, Debug)]
 pub struct FileSystemCache {
     directory: PathBuf,
@@ -19,6 +20,7 @@ struct CacheFile {
 }
 
 impl FileSystemCache {
+    /// Stores entries in `directory`, which is created on the first write.
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
@@ -75,7 +77,7 @@ impl CacheBackend for FileSystemCache {
             let file_path = self.file_path(key);
             let payload = CacheFile {
                 value,
-                expires_at_unix: Self::unix_now() + ttl.as_secs(),
+                expires_at_unix: Self::unix_now().saturating_add(ttl.as_secs()),
             };
 
             let encoded = serde_json::to_string(&payload).map_err(|error| {

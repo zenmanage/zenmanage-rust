@@ -1,10 +1,15 @@
 #[cfg(feature = "axum")]
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[cfg(feature = "axum")]
-use axum::{Router, extract::Extension, response::IntoResponse, routing::get};
+use axum::{
+    Router,
+    extract::{Extension, Query},
+    response::IntoResponse,
+    routing::get,
+};
 #[cfg(feature = "axum")]
-use zenmanage::{ConfigBuilder, Zenmanage, integrations::axum::extension_layer};
+use zenmanage::{ConfigBuilder, Context, Zenmanage, integrations::axum::extension_layer};
 
 #[cfg(feature = "axum")]
 #[tokio::main]
@@ -30,8 +35,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(feature = "axum")]
-async fn handler(Extension(sdk): Extension<Arc<Zenmanage>>) -> impl IntoResponse {
-    match sdk.flags().single("example-flag", Some(false)).await {
+async fn handler(
+    Extension(sdk): Extension<Arc<Zenmanage>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    // Take the user from your own authentication; a query parameter keeps the
+    // example short.
+    let user = params.get("user").cloned().unwrap_or_default();
+    let flags = sdk
+        .flags()
+        .with_context(Context::single("user", user, None::<String>));
+
+    match flags.single("example-flag", Some(false)).await {
         Ok(flag) => format!("feature enabled: {}", flag.is_enabled()),
         Err(error) => format!("error: {error}"),
     }

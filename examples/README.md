@@ -1,6 +1,6 @@
 # Zenmanage Rust SDK Examples
 
-These examples mirror the sample set from the JavaScript and PHP SDKs.
+These examples mirror the sample set from the JavaScript and PHP SDKs. The web framework examples read the user from a `?user=` query parameter.
 
 ## Run
 

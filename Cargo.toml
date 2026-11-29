@@ -1,15 +1,20 @@
 [package]
 name = "zenmanage"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2024"
-description = "Official Zenmanage Rust SDK for async feature flags and deterministic rollouts"
+rust-version = "1.88"
+description = "Official Zenmanage feature flags SDK for Rust"
 license = "MIT"
 repository = "https://github.com/zenmanage/zenmanage-rust"
 homepage = "https://zenmanage.com"
 documentation = "https://docs.rs/zenmanage"
 readme = "README.md"
-keywords = ["feature-flags", "rollouts", "experimentation", "sdk"]
+keywords = ["feature-flags", "feature-toggles", "rollouts", "remote-config", "zenmanage"]
 categories = ["api-bindings", "web-programming"]
+exclude = [".github/", ".gitignore", "scripts/"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []
@@ -28,7 +33,7 @@ rocket = { version = "0.5", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "rt", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

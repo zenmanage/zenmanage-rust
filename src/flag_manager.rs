@@ -1,6 +1,13 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
-use tokio::sync::RwLock;
+use serde::Deserialize;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     api_client::RulesApiClient,
@@ -11,24 +18,82 @@ use crate::{
     flag::{Flag, FlagValue},
     rollout::is_in_bucket,
     rule_engine::RuleEngine,
-    types::{FlagData, FlagTarget, FlagType},
+    types::{FlagData, FlagTarget, FlagType, Rule, RulesResponse},
 };
 
 const CACHE_KEY: &str = "zenmanage_rules";
+/// Added to the cached payload so that its age survives the cache.
+const FETCHED_AT: &str = "fetched_at_ms";
+
+/// How long to keep serving expired rules after a reload fails before trying
+/// again, when the cache TTL is longer than this.
+const RELOAD_RETRY: Duration = Duration::from_secs(30);
+
+/// The loaded rules, shared by a manager and every clone of it.
+#[derive(Default)]
+struct RulesState {
+    loaded: RwLock<Option<Loaded>>,
+    /// Held while loading, so concurrent callers share one load.
+    loading: Mutex<()>,
+    /// Counts finished load attempts.
+    attempts: AtomicU64,
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+/// Rules read from the cache.
+struct Cached {
+    flags: Arc<[Flag]>,
+    /// How much of the TTL is left, counted from when the rules were fetched.
+    remaining: Duration,
+}
+
+#[derive(Clone)]
+struct Loaded {
+    flags: Arc<[Flag]>,
+    /// `None` when the TTL is too large to ever pass.
+    expires_at: Option<Instant>,
+}
+
+impl Loaded {
+    fn new(flags: Arc<[Flag]>, ttl: Duration) -> Self {
+        Self {
+            flags,
+            expires_at: Instant::now().checked_add(ttl),
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| Instant::now() >= expires_at)
+    }
+}
 
 /// Async flag manager that fetches, caches, and evaluates flags.
+///
+/// Rules are loaded on first use and kept in memory for the cache TTL. The next
+/// evaluation after that reloads them; if the reload fails, the rules already in
+/// memory keep being served. Clones share the loaded rules, and each carries its
+/// own context and defaults.
 #[derive(Clone)]
 pub struct FlagManager {
     api_client: Arc<dyn RulesApiClient>,
     cache: SharedCache,
     rule_engine: RuleEngine,
     cache_ttl: Duration,
-    flags: Arc<RwLock<Option<Vec<Flag>>>>,
+    state: Arc<RulesState>,
     context: Context,
     defaults: DefaultsCollection,
 }
 
 impl FlagManager {
+    /// Builds a manager from its parts. Most applications get one from
+    /// [`Zenmanage::flags`](crate::Zenmanage::flags).
     pub fn new(
         api_client: Arc<dyn RulesApiClient>,
         cache: SharedCache,
@@ -40,138 +105,264 @@ impl FlagManager {
             cache,
             rule_engine,
             cache_ttl,
-            flags: Arc::new(RwLock::new(None)),
+            state: Arc::default(),
             context: Context::default(),
             defaults: DefaultsCollection::new(),
         }
     }
 
+    /// Evaluates flags for `context`.
     pub fn with_context(mut self, context: Context) -> Self {
         self.context = context;
         self
     }
 
+    /// Uses `defaults` for flags that can't be resolved.
     pub fn with_defaults(mut self, defaults: DefaultsCollection) -> Self {
         self.defaults = defaults;
         self
     }
 
+    /// Every flag in the environment, evaluated for the current context.
+    /// Doesn't report usage.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the rules have never been loaded and can't be.
     pub async fn all(&self) -> Result<Vec<Flag>> {
-        self.ensure_rules_loaded().await?;
-        let flags = self.flags.read().await;
-        let rules = flags.as_ref().map(Vec::as_slice).unwrap_or(&[]);
-
-        rules
+        self.rules()
+            .await?
             .iter()
             .cloned()
             .map(|flag| self.evaluate_flag(flag))
-            .collect::<Result<Vec<_>>>()
+            .collect()
     }
 
+    /// One flag, evaluated for the current context, and reports its usage.
+    ///
+    /// When the flag can't be found, including when the rules can't be loaded,
+    /// the result comes from `default_value`, then from the
+    /// [`DefaultsCollection`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the flag can't be found and has no default.
     pub async fn single(
         &self,
         key: &str,
         default_value: Option<impl Into<FlagValue>>,
     ) -> Result<Flag> {
-        self.load_flags_or_fall_back_to_defaults().await;
-
-        let default_value: Option<FlagValue> = default_value.map(Into::into);
-
-        {
-            let flags = self.flags.read().await;
-            if let Some(found) = flags
-                .as_ref()
-                .and_then(|items| items.iter().find(|flag| flag.key() == key))
-            {
-                let effective_default = self.resolve_effective_default(key, default_value.as_ref());
-                self.api_client
-                    .report_usage(
-                        key,
-                        self.usage_context().as_ref(),
-                        effective_default.as_ref(),
-                    )
-                    .await?;
-                return self.evaluate_flag(found.clone());
-            }
-        }
-
-        if let Some(default_value) = default_value {
-            self.api_client
-                .report_usage(key, self.usage_context().as_ref(), Some(&default_value))
-                .await?;
-            return Ok(Flag::from_default(key, default_value));
-        }
-
-        if let Some(default_value) = self.defaults.get(key).cloned() {
-            self.api_client
-                .report_usage(key, self.usage_context().as_ref(), Some(&default_value))
-                .await?;
-            return Ok(Flag::from_default(key, default_value));
-        }
-
-        Err(ZenmanageError::Evaluation(format!("flag not found: {key}")))
-    }
-
-    pub async fn refresh_rules(&self) -> Result<()> {
-        self.load_rules_from_api().await
-    }
-
-    /// Ensure rules are loaded, falling back to treating them as absent (so
-    /// callers fall through to their own default handling) if rule-loading
-    /// fails outright — e.g. the environment is unreachable or invalid.
-    ///
-    /// Unlike `ensure_rules_loaded`, this never surfaces the load error to
-    /// the caller. It exists specifically for `single()`, which must still
-    /// serve a caller-provided default even when rules can't be loaded.
-    /// `refresh_rules()` intentionally does not use this — an explicit
-    /// refresh should still surface its own failure.
-    async fn load_flags_or_fall_back_to_defaults(&self) {
-        if let Err(err) = self.ensure_rules_loaded().await {
+        // `all()` and `refresh_rules()` surface a load failure; this falls
+        // through to the defaults instead.
+        let rules = self.rules().await.unwrap_or_else(|error| {
             log::warn!(
-                "zenmanage: failed to load rules, falling back to configured defaults: {err}"
+                "zenmanage: failed to load rules, falling back to configured defaults: {error}"
             );
+            Arc::default()
+        });
+
+        let effective_default = default_value
+            .map(Into::into)
+            .or_else(|| self.defaults.get(key).cloned());
+
+        if let Some(found) = rules.iter().find(|flag| flag.key() == key) {
+            self.report(key, effective_default.as_ref()).await;
+            return self.evaluate_flag(found.clone());
+        }
+
+        let Some(default_value) = effective_default else {
+            return Err(ZenmanageError::Evaluation(format!("flag not found: {key}")));
+        };
+
+        self.report(key, Some(&default_value)).await;
+        Ok(Flag::from_default(key, default_value))
+    }
+
+    /// Reports usage of a flag for the current context. [`single`](Self::single)
+    /// already does this; call it only for a flag read some other way, such as
+    /// from [`all`](Self::all).
+    ///
+    /// The report is sent in the background.
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the context or default can't be encoded.
+    pub async fn report_usage(&self, key: &str, default_value: Option<FlagValue>) -> Result<()> {
+        self.api_client
+            .report_usage(key, self.usage_context(), default_value.as_ref())
+            .await
+    }
+
+    /// Waits until no usage report is in flight. Call it before a short-lived
+    /// program exits, or its last reports may be lost.
+    pub async fn flush_usage(&self) {
+        self.api_client.flush_usage().await;
+    }
+
+    /// Fetches the rules from the API now, ignoring the cache.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the rules can't be fetched. The rules already loaded are kept.
+    pub async fn refresh_rules(&self) -> Result<()> {
+        let _loading = self.state.loading.lock().await;
+        self.fetch_rules().await.map(drop)
+    }
+
+    async fn report(&self, key: &str, default_value: Option<&FlagValue>) {
+        // Reporting must never break an evaluation.
+        if let Err(error) = self
+            .api_client
+            .report_usage(key, self.usage_context(), default_value)
+            .await
+        {
+            log::debug!("zenmanage: usage report for \"{key}\" failed: {error}");
         }
     }
 
-    async fn ensure_rules_loaded(&self) -> Result<()> {
+    /// The current rules, loading or reloading them if needed.
+    async fn rules(&self) -> Result<Arc<[Flag]>> {
+        let attempts = self.state.attempts.load(Ordering::Acquire);
+        let current = self.state.loaded.read().await.clone();
+
+        let stale = match current {
+            Some(loaded) if !loaded.is_expired() => return Ok(loaded.flags),
+            other => other.map(|loaded| loaded.flags),
+        };
+
+        let _loading = match &stale {
+            // Someone else is reloading: serve what's here rather than wait.
+            Some(flags) => match self.state.loading.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return Ok(flags.clone()),
+            },
+            None => self.state.loading.lock().await,
+        };
+
+        match self.state.loaded.read().await.as_ref() {
+            Some(loaded) if !loaded.is_expired() => return Ok(loaded.flags.clone()),
+            // Loaded while this caller waited, and already expired (a zero TTL).
+            Some(loaded) if stale.is_none() => return Ok(loaded.flags.clone()),
+            // The load this caller waited for failed; don't repeat it straight away.
+            None if self.state.attempts.load(Ordering::Acquire) != attempts => {
+                return Err(ZenmanageError::FetchRules {
+                    message: "rules could not be loaded".to_owned(),
+                    status_code: None,
+                });
+            }
+            _ => {}
+        }
+
+        let result = self.load_rules().await;
+        self.state.attempts.fetch_add(1, Ordering::Release);
+
+        match (result, stale) {
+            (Err(error), Some(flags)) => {
+                log::warn!(
+                    "zenmanage: failed to reload rules, keeping the ones already loaded: {error}"
+                );
+                self.store(flags.clone(), self.cache_ttl.min(RELOAD_RETRY))
+                    .await;
+                Ok(flags)
+            }
+            (result, _) => result,
+        }
+    }
+
+    /// Rules from the cache while they're within the TTL, otherwise from the
+    /// API. If the API fails, whatever the cache still holds is used.
+    async fn load_rules(&self) -> Result<Arc<[Flag]>> {
+        let cached = self.read_cache().await;
+
+        if let Some(cached) = &cached
+            && !cached.remaining.is_zero()
         {
-            let flags = self.flags.read().await;
-            if flags.is_some() {
-                return Ok(());
+            self.store(cached.flags.clone(), cached.remaining).await;
+            return Ok(cached.flags.clone());
+        }
+
+        match (self.fetch_rules().await, cached) {
+            (Err(error), Some(cached)) => {
+                log::warn!("zenmanage: failed to fetch rules, using expired cached ones: {error}");
+                self.store(cached.flags.clone(), self.cache_ttl.min(RELOAD_RETRY))
+                    .await;
+                Ok(cached.flags)
+            }
+            (result, _) => result,
+        }
+    }
+
+    async fn read_cache(&self) -> Option<Cached> {
+        let text = match self.cache.get(CACHE_KEY).await {
+            Ok(text) => text?,
+            Err(error) => {
+                log::warn!("zenmanage: failed to read the rules cache: {error}");
+                return None;
+            }
+        };
+
+        let parsed = serde_json::from_str::<serde_json::Value>(&text).and_then(|value| {
+            let fetched_at = value.get(FETCHED_AT).and_then(serde_json::Value::as_u64);
+            RulesResponse::deserialize(value).map(|response| (response, fetched_at))
+        });
+
+        match parsed {
+            Ok((response, fetched_at)) => {
+                // An entry without a fetch time counts as new.
+                let age = fetched_at.map_or(0, |at| unix_millis().saturating_sub(at));
+                Some(Cached {
+                    flags: Self::known_flags(response.flags),
+                    remaining: self.cache_ttl.saturating_sub(Duration::from_millis(age)),
+                })
+            }
+            Err(error) => {
+                log::warn!("zenmanage: ignoring unreadable cached rules: {error}");
+                None
             }
         }
+    }
 
-        if let Some(cached) = self.cache.get(CACHE_KEY).await?
-            && let Ok(response) = serde_json::from_str::<crate::types::RulesResponse>(&cached)
-        {
-            let mut write_guard = self.flags.write().await;
-            *write_guard = Some(Self::known_flags(response.flags));
-            return Ok(());
+    async fn fetch_rules(&self) -> Result<Arc<[Flag]>> {
+        let response = self.api_client.get_rules().await?;
+
+        let mut payload = serde_json::to_value(&response)?;
+        if let Some(fields) = payload.as_object_mut() {
+            fields.insert(FETCHED_AT.to_owned(), unix_millis().into());
         }
 
-        self.load_rules_from_api().await
+        if let Err(error) = self
+            .cache
+            .set(CACHE_KEY, payload.to_string(), self.cache_ttl)
+            .await
+        {
+            log::warn!("zenmanage: failed to write the rules cache: {error}");
+        }
+
+        let flags = Self::known_flags(response.flags);
+        self.store(flags.clone(), self.cache_ttl).await;
+
+        Ok(flags)
     }
 
-    async fn load_rules_from_api(&self) -> Result<()> {
-        let response = self.api_client.get_rules().await?;
-        let encoded = serde_json::to_string(&response)?;
-        self.cache.set(CACHE_KEY, encoded, self.cache_ttl).await?;
-
-        let mut write_guard = self.flags.write().await;
-        *write_guard = Some(Self::known_flags(response.flags));
-
-        Ok(())
+    async fn store(&self, flags: Arc<[Flag]>, ttl: Duration) {
+        *self.state.loaded.write().await = Some(Loaded::new(flags, ttl));
     }
 
-    /// Converts flag payloads into evaluable `Flag`s, dropping any whose
-    /// `type` this SDK release doesn't recognize (e.g. a future flag type
-    /// served before this SDK understands it). Each dropped flag is logged
-    /// once so it isn't silently swallowed; callers still get their default
-    /// value through the normal "flag not found" fallback in `single`.
-    fn known_flags(flags: Vec<FlagData>) -> Vec<Flag> {
+    /// Converts flag payloads into evaluable `Flag`s with their rules in
+    /// position order, dropping any whose `type` this SDK release doesn't
+    /// recognize (e.g. a future flag type served before this SDK understands
+    /// it). Each dropped flag is logged so it isn't silently swallowed; callers
+    /// still get their default value through the normal "flag not found"
+    /// fallback in `single`.
+    fn known_flags(flags: Vec<FlagData>) -> Arc<[Flag]> {
+        // Stable, so rules without a position keep the order they arrived in.
+        fn sort(rules: &mut [Rule]) {
+            rules.sort_by_key(|rule| rule.position.unwrap_or(0));
+        }
+
         flags
             .into_iter()
-            .filter_map(|data| {
+            .filter_map(|mut data| {
                 if data.flag_type == FlagType::Unknown {
                     log::warn!(
                         "zenmanage: flag \"{}\" has a type this SDK version doesn't recognize; \
@@ -179,6 +370,11 @@ impl FlagManager {
                         data.key
                     );
                     return None;
+                }
+
+                sort(&mut data.rules);
+                if let Some(rollout) = &mut data.rollout {
+                    sort(&mut rollout.rules);
                 }
 
                 Some(Flag::from_data(data))
@@ -228,24 +424,8 @@ impl FlagManager {
         Flag::from_data(data)
     }
 
-    /// Resolve the default value that would be used if this flag fell back,
-    /// prioritizing the inline parameter over a `DefaultsCollection` entry.
-    fn resolve_effective_default(
-        &self,
-        key: &str,
-        default_value: Option<&FlagValue>,
-    ) -> Option<FlagValue> {
-        default_value
-            .cloned()
-            .or_else(|| self.defaults.get(key).cloned())
-    }
-
-    fn usage_context(&self) -> Option<Context> {
-        if self.context.is_anonymous() {
-            return None;
-        }
-
-        Some(self.context.clone())
+    fn usage_context(&self) -> Option<&Context> {
+        (!self.context.is_anonymous()).then_some(&self.context)
     }
 }
 
@@ -257,8 +437,8 @@ mod tests {
 
     use crate::{
         api_client::RulesApiClient,
-        cache::memory::MemoryCache,
-        context::Context,
+        cache::{CacheBackend, CacheFuture, memory::MemoryCache},
+        context::{Attribute, Context},
         rule_engine::RuleEngine,
         types::{FlagData, FlagTarget, FlagType, PrimitiveValue, RuleValue, RulesResponse},
     };
@@ -825,6 +1005,450 @@ mod tests {
             result.is_err(),
             "with no default available at all, single() should still surface an error"
         );
+    }
+
+    /// Serves the scripted responses in order, repeating the last one. `None`
+    /// is a failed fetch.
+    #[derive(Debug)]
+    struct ScriptedApiClient {
+        script: Vec<Option<bool>>,
+        delay: Duration,
+        fetches: AtomicU64,
+        reports: Mutex<Vec<(String, Option<Context>)>>,
+        fail_reports: bool,
+    }
+
+    impl ScriptedApiClient {
+        fn new(script: Vec<Option<bool>>) -> Arc<Self> {
+            Arc::new(Self {
+                script,
+                delay: Duration::ZERO,
+                fetches: AtomicU64::new(0),
+                reports: Mutex::new(Vec::new()),
+                fail_reports: false,
+            })
+        }
+
+        fn slow(script: Vec<Option<bool>>, delay: Duration) -> Arc<Self> {
+            let mut client = Self::new(script);
+            Arc::get_mut(&mut client).unwrap().delay = delay;
+            client
+        }
+
+        fn fetches(&self) -> u64 {
+            self.fetches.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl RulesApiClient for ScriptedApiClient {
+        async fn get_rules(&self) -> Result<RulesResponse> {
+            let position = self.fetches.fetch_add(1, Ordering::SeqCst) as usize;
+            tokio::time::sleep(self.delay).await;
+
+            match self.script[position.min(self.script.len() - 1)] {
+                Some(enabled) => Ok(RulesResponse {
+                    version: "1".to_owned(),
+                    flags: vec![flag("new-dashboard", enabled)],
+                }),
+                None => Err(ZenmanageError::FetchRules {
+                    message: "unavailable".to_owned(),
+                    status_code: Some(503),
+                }),
+            }
+        }
+
+        async fn report_usage(
+            &self,
+            key: &str,
+            context: Option<&Context>,
+            _default_value: Option<&FlagValue>,
+        ) -> Result<()> {
+            self.reports
+                .lock()
+                .unwrap()
+                .push((key.to_owned(), context.cloned()));
+
+            if self.fail_reports {
+                Err(ZenmanageError::Network("offline".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn manager(api_client: Arc<ScriptedApiClient>, ttl: Duration) -> FlagManager {
+        FlagManager::new(api_client, Arc::new(MemoryCache::new()), RuleEngine, ttl)
+    }
+
+    async fn is_enabled(manager: &FlagManager) -> bool {
+        manager
+            .single("new-dashboard", Option::<FlagValue>::None)
+            .await
+            .expect("flag")
+            .is_enabled()
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const SHORT: Duration = Duration::from_millis(30);
+
+    #[tokio::test]
+    async fn rules_are_loaded_once_within_the_ttl() {
+        let api_client = ScriptedApiClient::new(vec![Some(false), Some(true)]);
+        let manager = manager(api_client.clone(), HOUR);
+
+        assert!(!is_enabled(&manager).await);
+        assert!(!is_enabled(&manager.clone()).await);
+
+        assert_eq!(api_client.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn rules_are_reloaded_after_the_ttl() {
+        let api_client = ScriptedApiClient::new(vec![Some(false), Some(true)]);
+        let manager = manager(api_client.clone(), SHORT);
+
+        assert!(!is_enabled(&manager).await);
+        tokio::time::sleep(SHORT * 2).await;
+
+        assert!(is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_keeps_the_loaded_rules() {
+        let api_client = ScriptedApiClient::new(vec![Some(true), None]);
+        let manager = manager(api_client.clone(), SHORT);
+
+        assert!(is_enabled(&manager).await);
+        tokio::time::sleep(SHORT * 2).await;
+
+        assert!(is_enabled(&manager).await);
+        // The next attempt waits rather than following straight away.
+        assert!(is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 2);
+        assert_eq!(manager.all().await.expect("all").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_rules_are_served_while_another_caller_reloads() {
+        let api_client =
+            ScriptedApiClient::slow(vec![Some(false), Some(true)], Duration::from_millis(100));
+        let manager = manager(api_client.clone(), SHORT);
+
+        assert!(!is_enabled(&manager).await);
+        tokio::time::sleep(SHORT * 2).await;
+
+        let reloading = tokio::spawn({
+            let manager = manager.clone();
+            async move { is_enabled(&manager).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let started = Instant::now();
+        assert!(!is_enabled(&manager).await);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(reloading.await.unwrap());
+        assert_eq!(api_client.fetches(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_calls_share_one_load() {
+        let api_client = ScriptedApiClient::slow(vec![Some(true)], Duration::from_millis(50));
+        let manager = manager(api_client.clone(), HOUR);
+
+        let (first, second, third) = tokio::join!(
+            is_enabled(&manager),
+            is_enabled(&manager),
+            is_enabled(&manager)
+        );
+
+        assert!(first && second && third);
+        assert_eq!(api_client.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_zero_ttl_reloads_every_time_and_concurrent_first_calls_succeed() {
+        let api_client = ScriptedApiClient::slow(vec![Some(true)], Duration::from_millis(50));
+        let manager = manager(api_client.clone(), Duration::ZERO);
+
+        let (first, second) = tokio::join!(manager.all(), manager.all());
+
+        assert_eq!(first.expect("first").len(), 1);
+        assert_eq!(second.expect("second").len(), 1);
+        assert_eq!(api_client.fetches(), 1);
+        assert!(is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_a_failed_load_and_later_ones_retry() {
+        let api_client = ScriptedApiClient::slow(vec![None, Some(true)], Duration::from_millis(50));
+        let manager = manager(api_client.clone(), HOUR);
+
+        let (first, second) = tokio::join!(manager.all(), manager.all());
+
+        assert!(first.is_err() && second.is_err());
+        assert_eq!(api_client.fetches(), 1);
+        assert!(is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_rules_replaces_the_loaded_rules_for_every_clone() {
+        let api_client = ScriptedApiClient::new(vec![Some(false), Some(true), None]);
+        let manager = manager(api_client.clone(), HOUR);
+        let scoped =
+            manager
+                .clone()
+                .with_context(Context::single("user", "user-1", None::<String>));
+
+        assert!(!is_enabled(&scoped).await);
+        manager.refresh_rules().await.expect("refresh");
+        assert!(is_enabled(&scoped).await);
+
+        assert!(manager.refresh_rules().await.is_err());
+        assert!(is_enabled(&scoped).await);
+    }
+
+    #[tokio::test]
+    async fn cached_rules_are_used_without_a_fetch() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let cache: SharedCache = Arc::new(MemoryCache::new());
+        let first = FlagManager::new(api_client.clone(), cache.clone(), RuleEngine, HOUR);
+        let second = FlagManager::new(api_client.clone(), cache, RuleEngine, HOUR);
+
+        assert!(is_enabled(&first).await);
+        assert!(is_enabled(&second).await);
+
+        assert_eq!(api_client.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_cache_entry_is_replaced_from_the_api() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let cache: SharedCache = Arc::new(MemoryCache::new());
+        cache
+            .set(CACHE_KEY, "not json".to_owned(), HOUR)
+            .await
+            .expect("seed");
+        let manager = FlagManager::new(api_client.clone(), cache.clone(), RuleEngine, HOUR);
+
+        assert!(is_enabled(&manager).await);
+
+        let cached = cache.get(CACHE_KEY).await.expect("get").expect("entry");
+        assert!(cached.contains("new-dashboard"));
+    }
+
+    /// A cache holding rules fetched `age` ago, which it never expires itself.
+    async fn cache_aged(age: Duration) -> SharedCache {
+        let mut payload = serde_json::to_value(RulesResponse {
+            version: "1".to_owned(),
+            flags: vec![flag("new-dashboard", false)],
+        })
+        .expect("payload");
+        payload[FETCHED_AT] = (unix_millis() - age.as_millis() as u64).into();
+
+        let cache: SharedCache = Arc::new(MemoryCache::new());
+        cache
+            .set(CACHE_KEY, payload.to_string(), HOUR * 24)
+            .await
+            .expect("seed");
+        cache
+    }
+
+    #[tokio::test]
+    async fn rules_from_the_cache_expire_when_the_original_ttl_does() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let cache = cache_aged(HOUR - Duration::from_millis(200)).await;
+        let manager = FlagManager::new(api_client.clone(), cache, RuleEngine, HOUR);
+
+        assert!(!is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_cache_entry_is_replaced_from_the_api() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let cache = cache_aged(HOUR * 2).await;
+        let manager = FlagManager::new(api_client.clone(), cache, RuleEngine, HOUR);
+
+        assert!(is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_cache_entry_is_used_when_the_api_fails() {
+        let api_client = ScriptedApiClient::new(vec![None]);
+        let cache = cache_aged(HOUR * 2).await;
+        let manager = FlagManager::new(api_client.clone(), cache, RuleEngine, HOUR);
+
+        assert!(!is_enabled(&manager).await);
+        assert!(!is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 1);
+    }
+
+    /// A cache whose every call fails.
+    struct BrokenCache;
+
+    impl CacheBackend for BrokenCache {
+        fn get<'a>(&'a self, _key: &'a str) -> CacheFuture<'a, Option<String>> {
+            Box::pin(async { Err(ZenmanageError::Cache("down".to_owned())) })
+        }
+
+        fn set<'a>(&'a self, _key: &'a str, _value: String, _ttl: Duration) -> CacheFuture<'a, ()> {
+            Box::pin(async { Err(ZenmanageError::Cache("down".to_owned())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_cache_does_not_stop_evaluation() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let manager = FlagManager::new(api_client.clone(), Arc::new(BrokenCache), RuleEngine, HOUR);
+
+        assert!(is_enabled(&manager).await);
+        manager.refresh_rules().await.expect("refresh");
+    }
+
+    #[tokio::test]
+    async fn a_ttl_too_large_to_add_to_the_clock_never_expires() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let manager = manager(api_client.clone(), Duration::from_secs(u64::MAX));
+
+        assert!(is_enabled(&manager).await);
+        assert!(is_enabled(&manager).await);
+
+        assert_eq!(api_client.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_usage_report_does_not_fail_the_evaluation() {
+        let mut api_client = ScriptedApiClient::new(vec![Some(true)]);
+        Arc::get_mut(&mut api_client).unwrap().fail_reports = true;
+        let manager = manager(api_client, HOUR);
+
+        assert!(is_enabled(&manager).await);
+        let missing = manager
+            .single("missing", Some(true))
+            .await
+            .expect("default");
+        assert!(missing.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn report_usage_sends_the_managers_context() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let context = Context::single("user", "user-1", None::<String>);
+        let anonymous = manager(api_client.clone(), HOUR);
+        let scoped = anonymous.clone().with_context(context.clone());
+
+        anonymous.report_usage("a", None).await.expect("report");
+        scoped
+            .report_usage("b", Some(FlagValue::Boolean(true)))
+            .await
+            .expect("report");
+        scoped.flush_usage().await;
+
+        assert_eq!(
+            *api_client.reports.lock().unwrap(),
+            [("a".to_owned(), None), ("b".to_owned(), Some(context))]
+        );
+        assert_eq!(api_client.fetches(), 0);
+    }
+
+    #[tokio::test]
+    async fn rules_are_evaluated_in_position_order() {
+        let raw_payload = r#"{
+            "version": "1",
+            "flags": [{
+                "version": "1",
+                "type": "string",
+                "key": "variant",
+                "name": "variant",
+                "target": { "value": { "value": { "string": "base" } } },
+                "rules": [
+                    {"position": 2, "value": {"value": {"string": "second"}},
+                     "criteria": {"selector": "attribute", "selector_subtype": "country", "comparer": "equal", "values": ["US"]}},
+                    {"position": 1, "value": {"value": {"string": "first"}},
+                     "criteria": {"selector": "attribute", "selector_subtype": "plan", "comparer": "equal", "values": ["free"]}}
+                ]
+            }]
+        }"#;
+        let response: RulesResponse = serde_json::from_str(raw_payload).expect("payload");
+        let context = Context::single("user", "user-1", None::<String>)
+            .add_attribute(Attribute::new("country", vec!["US"]))
+            .add_attribute(Attribute::new("plan", vec!["free"]));
+
+        let flag = FlagManager::new(
+            Arc::new(FakeApiClient::new(response)),
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            HOUR,
+        )
+        .with_context(context)
+        .single("variant", Option::<FlagValue>::None)
+        .await
+        .expect("flag");
+
+        assert_eq!(flag.as_string(), "first");
+    }
+
+    #[tokio::test]
+    async fn a_rollout_applies_only_inside_the_bucket() {
+        let raw_payload = r#"{
+            "version": "1",
+            "flags": [{
+                "version": "1",
+                "type": "string",
+                "key": "stage",
+                "name": "stage",
+                "target": { "value": { "value": { "string": "base" } } },
+                "rules": [],
+                "rollout": {
+                    "percentage": 50,
+                    "salt": "abc123",
+                    "status": "active",
+                    "target": { "value": { "value": { "string": "rollout" } } },
+                    "rules": [
+                        {"position": 1, "value": {"value": {"string": "rollout-ca"}},
+                         "criteria": {"selector": "attribute", "selector_subtype": "country", "comparer": "equal", "values": ["CA"]}}
+                    ]
+                }
+            }]
+        }"#;
+        let response: RulesResponse = serde_json::from_str(raw_payload).expect("payload");
+        let manager = FlagManager::new(
+            Arc::new(FakeApiClient::new(response)),
+            Arc::new(MemoryCache::new()),
+            RuleEngine,
+            HOUR,
+        );
+        let evaluate = |context: Context| {
+            let manager = manager.clone().with_context(context);
+            async move {
+                manager
+                    .single("stage", Option::<FlagValue>::None)
+                    .await
+                    .expect("flag")
+                    .as_string()
+            }
+        };
+
+        // Bucket 3 and bucket 54 of 100.
+        let inside = Context::single("user", "ctx-beta", None::<String>);
+        let outside = Context::single("user", "ctx-alpha", None::<String>);
+        let canadian = inside
+            .clone()
+            .add_attribute(Attribute::new("country", vec!["CA"]));
+
+        assert_eq!(evaluate(inside).await, "rollout");
+        assert_eq!(evaluate(canadian).await, "rollout-ca");
+        assert_eq!(evaluate(outside).await, "base");
+        assert_eq!(evaluate(Context::default()).await, "base");
     }
 
     #[tokio::test]

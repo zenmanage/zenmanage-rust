@@ -7,6 +7,7 @@ use super::{CacheBackend, CacheFuture};
 pub struct NullCache;
 
 impl NullCache {
+    /// A cache that keeps nothing.
     pub fn new() -> Self {
         Self
     }

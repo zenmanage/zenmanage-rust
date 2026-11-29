@@ -3,9 +3,13 @@ use crate::types::{FlagData, FlagTarget, FlagType, PrimitiveValue, RolloutData, 
 /// Public flag value type returned by typed accessors.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FlagValue {
+    /// The value of a `boolean` flag.
     Boolean(bool),
+    /// The value of a `string` flag.
     String(String),
+    /// The value of a `number` flag.
     Number(f64),
+    /// The decoded value of a `json` flag.
     Json(serde_json::Value),
 }
 
@@ -58,49 +62,40 @@ impl From<serde_json::Value> for FlagValue {
 }
 
 impl FlagValue {
+    /// The text of a string value. Every other type returns `""`; nothing is
+    /// converted.
     pub fn as_string(&self) -> String {
         match self {
-            Self::Boolean(v) => v.to_string(),
             Self::String(v) => v.clone(),
-            Self::Number(v) => v.to_string(),
-            Self::Json(_) => String::new(),
+            _ => String::new(),
         }
     }
 
+    /// The value of a boolean. Every other type returns `true`, whatever it
+    /// holds, matching the other Zenmanage SDKs. Use [`Flag::is_enabled`] to
+    /// ask whether a boolean flag is on.
     pub fn as_bool(&self) -> bool {
         match self {
             Self::Boolean(v) => *v,
-            Self::String(v) => !v.is_empty(),
-            Self::Number(v) => *v != 0.0,
-            Self::Json(_) => true,
+            _ => true,
         }
     }
 
+    /// The value of a number. Every other type returns `0`; nothing is
+    /// converted.
     pub fn as_number(&self) -> f64 {
         match self {
-            Self::Boolean(v) => {
-                if *v {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            Self::String(v) => v.parse::<f64>().unwrap_or(0.0),
             Self::Number(v) => *v,
-            Self::Json(_) => 0.0,
+            _ => 0.0,
         }
     }
 
-    /// Returns the decoded JSON value for a `json`-typed flag. Calling this
-    /// on any other type never attempts a lossy conversion -- it returns
-    /// `serde_json::Value::Null` as the safe "no value" fallback, matching
-    /// how the other typed accessors return a safe zero value (`""`, `0`)
-    /// for a mismatched type. Both JSON objects and JSON arrays are valid
-    /// decoded shapes.
+    /// The decoded value of a `json` flag, an object or an array. Every other
+    /// type returns an empty object.
     pub fn as_json(&self) -> serde_json::Value {
         match self {
             Self::Json(v) => v.clone(),
-            _ => serde_json::Value::Null,
+            _ => serde_json::Value::Object(serde_json::Map::new()),
         }
     }
 }
@@ -112,38 +107,47 @@ pub struct Flag {
 }
 
 impl Flag {
+    /// Wraps a flag payload.
     pub fn from_data(inner: FlagData) -> Self {
         Self { inner }
     }
 
+    /// The key used to look the flag up.
     pub fn key(&self) -> &str {
         &self.inner.key
     }
 
+    /// The display name.
     pub fn name(&self) -> &str {
         &self.inner.name
     }
 
+    /// The flag's type.
     pub fn flag_type(&self) -> &FlagType {
         &self.inner.flag_type
     }
 
+    /// The target holding the flag's current value.
     pub fn target(&self) -> &FlagTarget {
         &self.inner.target
     }
 
+    /// The flag's targeting rules.
     pub fn rules(&self) -> &[Rule] {
         &self.inner.rules
     }
 
+    /// The active percentage rollout, if there is one.
     pub fn rollout(&self) -> Option<&RolloutData> {
         self.inner.rollout.as_ref()
     }
 
+    /// The underlying payload.
     pub fn into_data(self) -> FlagData {
         self.inner
     }
 
+    /// Whether this is a boolean flag that is on. `false` for every other type.
     pub fn is_enabled(&self) -> bool {
         if self.inner.flag_type != FlagType::Boolean {
             return false;
@@ -152,22 +156,27 @@ impl Flag {
         self.as_bool()
     }
 
+    /// See [`FlagValue::as_bool`].
     pub fn as_bool(&self) -> bool {
         self.value().as_bool()
     }
 
+    /// See [`FlagValue::as_string`].
     pub fn as_string(&self) -> String {
         self.value().as_string()
     }
 
+    /// See [`FlagValue::as_number`].
     pub fn as_number(&self) -> f64 {
         self.value().as_number()
     }
 
+    /// See [`FlagValue::as_json`].
     pub fn as_json(&self) -> serde_json::Value {
         self.value().as_json()
     }
 
+    /// The flag's value with its type.
     pub fn value(&self) -> FlagValue {
         let v: &PrimitiveValue = &self.inner.target.value.value;
         if let Some(boolean) = v.boolean {
@@ -186,6 +195,7 @@ impl Flag {
         FlagValue::String(String::new())
     }
 
+    /// A flag standing in for one that couldn't be resolved, typed after `default_value`.
     pub fn from_default(key: impl Into<String>, default_value: impl Into<FlagValue>) -> Self {
         let key = key.into();
         let (flag_type, primitive) = match default_value.into() {
@@ -325,47 +335,46 @@ mod tests {
         let flag = flag_with(FlagType::Boolean, boolean_value(true));
         assert!(flag.is_enabled());
         assert!(flag.as_bool());
-        assert_eq!(flag.as_string(), "true");
-        assert_eq!(flag.as_number(), 1.0);
-        assert_eq!(flag.as_json(), serde_json::Value::Null);
+        assert_eq!(flag.as_string(), "");
+        assert_eq!(flag.as_number(), 0.0);
+        assert_eq!(flag.as_json(), serde_json::json!({}));
 
         let off = flag_with(FlagType::Boolean, boolean_value(false));
         assert!(!off.is_enabled());
         assert!(!off.as_bool());
-        assert_eq!(off.as_number(), 0.0);
     }
 
     #[test]
     fn string_flag_accessors() {
         let flag = flag_with(FlagType::String, string_value("control"));
         assert_eq!(flag.as_string(), "control");
-        assert!(flag.as_bool(), "non-empty string is truthy");
-        assert_eq!(flag.as_number(), 0.0, "non-numeric string parses to 0");
-        assert_eq!(flag.as_json(), serde_json::Value::Null);
+        assert!(flag.as_bool());
+        assert_eq!(flag.as_number(), 0.0);
+        assert_eq!(flag.as_json(), serde_json::json!({}));
 
         let numeric_string = flag_with(FlagType::String, string_value("42"));
-        assert_eq!(numeric_string.as_number(), 42.0);
+        assert_eq!(numeric_string.as_number(), 0.0, "text is never parsed");
 
         let empty = flag_with(FlagType::String, string_value(""));
-        assert!(!empty.as_bool(), "empty string is falsy");
+        assert!(empty.as_bool(), "as_bool is true for every non-boolean");
     }
 
     #[test]
     fn number_flag_accessors() {
         let flag = flag_with(FlagType::Number, number_value(42.0));
         assert_eq!(flag.as_number(), 42.0);
-        assert_eq!(flag.as_string(), "42");
-        assert!(flag.as_bool(), "non-zero number is truthy");
-        assert_eq!(flag.as_json(), serde_json::Value::Null);
+        assert_eq!(flag.as_string(), "");
+        assert!(flag.as_bool());
+        assert_eq!(flag.as_json(), serde_json::json!({}));
 
         let zero = flag_with(FlagType::Number, number_value(0.0));
-        assert!(!zero.as_bool(), "zero is falsy");
+        assert!(zero.as_bool(), "as_bool is true for every non-boolean");
     }
 
     #[test]
     fn is_enabled_returns_false_for_non_boolean_flags_regardless_of_value() {
-        // A truthy string/number value on a non-boolean flag must not make
-        // `is_enabled()` return true -- only `as_bool()` does lossy coercion.
+        // A string or number flag is never "enabled", although `as_bool()` is
+        // true for it.
         let truthy_string = flag_with(FlagType::String, string_value("yes"));
         assert!(!truthy_string.is_enabled());
         assert!(truthy_string.as_bool());
@@ -418,15 +427,14 @@ mod tests {
     }
 
     #[test]
-    fn as_json_on_non_json_flags_returns_null_safe_fallback() {
-        let boolean_flag = flag_with(FlagType::Boolean, boolean_value(true));
-        assert_eq!(boolean_flag.as_json(), serde_json::Value::Null);
-
-        let string_flag = flag_with(FlagType::String, string_value("hi"));
-        assert_eq!(string_flag.as_json(), serde_json::Value::Null);
-
-        let number_flag = flag_with(FlagType::Number, number_value(1.0));
-        assert_eq!(number_flag.as_json(), serde_json::Value::Null);
+    fn as_json_on_non_json_flags_returns_an_empty_object() {
+        for flag in [
+            flag_with(FlagType::Boolean, boolean_value(true)),
+            flag_with(FlagType::String, string_value("hi")),
+            flag_with(FlagType::Number, number_value(1.0)),
+        ] {
+            assert_eq!(flag.as_json(), serde_json::json!({}));
+        }
     }
 
     #[test]

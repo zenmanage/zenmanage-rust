@@ -61,5 +61,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("deterministic result: {}", one == two);
 
+    // Sends the last usage reports before the program exits.
+    sdk.flags().flush_usage().await;
+
     Ok(())
 }
