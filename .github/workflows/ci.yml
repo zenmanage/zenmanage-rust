@@ -60,6 +60,9 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+      - name: Test the release script
+        run: ./scripts/release_test.sh
+
       - name: Check the version has a changelog entry
         run: ./scripts/release.sh notes
 

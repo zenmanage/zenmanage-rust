@@ -71,27 +71,37 @@ impl RuleEngine {
         }
 
         let targets = attribute_targets(clause.value.as_ref());
-        let Some(first) = targets.first() else {
-            return false;
-        };
+        let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
 
-        match operator {
-            "equal" => values.iter().any(|value| value == first),
-            "notequal" => !values.iter().any(|value| value == first),
-            "in" => any_in(&values, &targets),
-            "notin" => !any_in(&values, &targets),
-            "contains" => values.iter().any(|value| value.contains(first.as_str())),
-            "notcontains" => !values.iter().any(|value| value.contains(first.as_str())),
-            "startswith" => values.iter().any(|value| value.starts_with(first.as_str())),
-            "notstartswith" => !values.iter().any(|value| value.starts_with(first.as_str())),
-            "endswith" => values.iter().any(|value| value.ends_with(first.as_str())),
-            "notendswith" => !values.iter().any(|value| value.ends_with(first.as_str())),
-            "gt" => compare_numbers(&values, first, |value, target| value > target),
-            "gte" => compare_numbers(&values, first, |value, target| value >= target),
-            "lt" => compare_numbers(&values, first, |value, target| value < target),
-            "lte" => compare_numbers(&values, first, |value, target| value <= target),
-            _ => false,
-        }
+        compare(operator, &values, &targets)
+    }
+}
+
+/// Compares `values` with the rule's `targets`. `in` and `notin` use every
+/// target and the other operators the first. Without a target nothing matches.
+fn compare(operator: &str, values: &[&str], targets: &[&str]) -> bool {
+    let Some(&first) = targets.first() else {
+        return false;
+    };
+    let any = |matches: &dyn Fn(&str) -> bool| values.iter().any(|value| matches(value));
+    let listed = |value: &str| targets.contains(&value);
+
+    match operator {
+        "equal" => any(&|value| value == first),
+        "notequal" => !any(&|value| value == first),
+        "in" => any(&listed),
+        "notin" => !any(&listed),
+        "contains" => any(&|value| value.contains(first)),
+        "notcontains" => !any(&|value| value.contains(first)),
+        "startswith" => any(&|value| value.starts_with(first)),
+        "notstartswith" => !any(&|value| value.starts_with(first)),
+        "endswith" => any(&|value| value.ends_with(first)),
+        "notendswith" => !any(&|value| value.ends_with(first)),
+        "gt" => compare_numbers(values, first, |value, target| value > target),
+        "gte" => compare_numbers(values, first, |value, target| value >= target),
+        "lt" => compare_numbers(values, first, |value, target| value < target),
+        "lte" => compare_numbers(values, first, |value, target| value <= target),
+        _ => false,
     }
 }
 
@@ -127,23 +137,8 @@ fn evaluate_membership(operator: &str, targets: &[RuleContextTarget], context: &
         })
         .map(|target| target.identifier.as_str())
         .collect();
-    let Some(first) = applicable.first() else {
-        return false;
-    };
 
-    match operator {
-        "equal" => identifier == *first,
-        "notequal" => identifier != *first,
-        "in" => applicable.contains(&identifier),
-        "notin" => !applicable.contains(&identifier),
-        _ => false,
-    }
-}
-
-fn any_in(values: &[&str], targets: &[String]) -> bool {
-    values
-        .iter()
-        .any(|value| targets.iter().any(|target| target == value))
+    compare(operator, &[identifier], &applicable)
 }
 
 fn compare_numbers(values: &[&str], target: &str, compare: fn(f64, f64) -> bool) -> bool {
@@ -429,6 +424,32 @@ mod tests {
         assert!(matches(&user(), "context", "notequal", targets.clone()));
         assert!(matches(&user(), "context", "in", targets.clone()));
         assert!(!matches(&user(), "context", "notin", targets));
+    }
+
+    #[test]
+    fn context_identifier_supports_string_comparisons() {
+        let targets = json!([{"identifier": "user", "type": "user"}]);
+        let suffix = json!(["-1"]);
+
+        for selector in ["context", "segment"] {
+            assert!(matches(&user(), selector, "contains", targets.clone()));
+            assert!(!matches(&user(), selector, "notcontains", targets.clone()));
+            assert!(matches(&user(), selector, "startswith", targets.clone()));
+            assert!(!matches(
+                &user(),
+                selector,
+                "notstartswith",
+                targets.clone()
+            ));
+            assert!(matches(&user(), selector, "endswith", suffix.clone()));
+            assert!(!matches(&user(), selector, "notendswith", suffix.clone()));
+            assert!(!matches(
+                &Context::default(),
+                selector,
+                "notcontains",
+                targets.clone()
+            ));
+        }
     }
 
     #[test]

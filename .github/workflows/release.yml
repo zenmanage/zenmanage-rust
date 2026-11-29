@@ -31,26 +31,7 @@ jobs:
         id: state
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          version="$(./scripts/release.sh version)"
-          status="$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' \
-            --user-agent "zenmanage-rust-release (https://github.com/${GITHUB_REPOSITORY})" \
-            "https://crates.io/api/v1/crates/zenmanage/${version}")"
-          case "$status" in
-            200) published=true ;;
-            404) published=false ;;
-            *) echo "crates.io answered ${status}; not publishing" >&2; exit 1 ;;
-          esac
-          if gh release view "v${version}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            released=true
-          else
-            released=false
-          fi
-          {
-            echo "version=${version}"
-            echo "published=${published}"
-            echo "released=${released}"
-          } >> "$GITHUB_OUTPUT"
+        run: ./scripts/release.sh state >> "$GITHUB_OUTPUT"
 
   # Every CI check, on the commit that is about to be published.
   verify:

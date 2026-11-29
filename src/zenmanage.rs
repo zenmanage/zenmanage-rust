@@ -117,6 +117,8 @@ mod tests {
     async fn evaluates_and_reports_with_every_cache_backend() {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("target/test-cache-{}", std::process::id()));
+        // A directory left by an earlier failed run would skip the first fetch.
+        let _ = std::fs::remove_dir_all(&directory);
 
         for backend in [
             CacheBackendType::Memory,
