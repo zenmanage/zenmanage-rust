@@ -3,9 +3,10 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{
@@ -21,6 +22,8 @@ use crate::{
 };
 
 const CACHE_KEY: &str = "zenmanage_rules";
+/// Added to the cached payload so that its age survives the cache.
+const FETCHED_AT: &str = "fetched_at_ms";
 
 /// How long to keep serving expired rules after a reload fails before trying
 /// again, when the cache TTL is longer than this.
@@ -34,6 +37,20 @@ struct RulesState {
     loading: Mutex<()>,
     /// Counts finished load attempts.
     attempts: AtomicU64,
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+/// Rules read from the cache.
+struct Cached {
+    flags: Arc<[Flag]>,
+    /// How much of the TTL is left, counted from when the rules were fetched.
+    remaining: Duration,
 }
 
 #[derive(Clone)]
@@ -252,28 +269,72 @@ impl FlagManager {
         }
     }
 
+    /// Rules from the cache while they're within the TTL, otherwise from the
+    /// API. If the API fails, whatever the cache still holds is used.
     async fn load_rules(&self) -> Result<Arc<[Flag]>> {
-        match self.cache.get(CACHE_KEY).await {
-            Ok(Some(cached)) => match serde_json::from_str::<RulesResponse>(&cached) {
-                Ok(response) => {
-                    let flags = Self::known_flags(response.flags);
-                    self.store(flags.clone(), self.cache_ttl).await;
-                    return Ok(flags);
-                }
-                Err(error) => log::warn!("zenmanage: ignoring unreadable cached rules: {error}"),
-            },
-            Ok(None) => {}
-            Err(error) => log::warn!("zenmanage: failed to read the rules cache: {error}"),
+        let cached = self.read_cache().await;
+
+        if let Some(cached) = &cached
+            && !cached.remaining.is_zero()
+        {
+            self.store(cached.flags.clone(), cached.remaining).await;
+            return Ok(cached.flags.clone());
         }
 
-        self.fetch_rules().await
+        match (self.fetch_rules().await, cached) {
+            (Err(error), Some(cached)) => {
+                log::warn!("zenmanage: failed to fetch rules, using expired cached ones: {error}");
+                self.store(cached.flags.clone(), self.cache_ttl.min(RELOAD_RETRY))
+                    .await;
+                Ok(cached.flags)
+            }
+            (result, _) => result,
+        }
+    }
+
+    async fn read_cache(&self) -> Option<Cached> {
+        let text = match self.cache.get(CACHE_KEY).await {
+            Ok(text) => text?,
+            Err(error) => {
+                log::warn!("zenmanage: failed to read the rules cache: {error}");
+                return None;
+            }
+        };
+
+        let parsed = serde_json::from_str::<serde_json::Value>(&text).and_then(|value| {
+            let fetched_at = value.get(FETCHED_AT).and_then(serde_json::Value::as_u64);
+            RulesResponse::deserialize(value).map(|response| (response, fetched_at))
+        });
+
+        match parsed {
+            Ok((response, fetched_at)) => {
+                // An entry without a fetch time counts as new.
+                let age = fetched_at.map_or(0, |at| unix_millis().saturating_sub(at));
+                Some(Cached {
+                    flags: Self::known_flags(response.flags),
+                    remaining: self.cache_ttl.saturating_sub(Duration::from_millis(age)),
+                })
+            }
+            Err(error) => {
+                log::warn!("zenmanage: ignoring unreadable cached rules: {error}");
+                None
+            }
+        }
     }
 
     async fn fetch_rules(&self) -> Result<Arc<[Flag]>> {
         let response = self.api_client.get_rules().await?;
-        let encoded = serde_json::to_string(&response)?;
 
-        if let Err(error) = self.cache.set(CACHE_KEY, encoded, self.cache_ttl).await {
+        let mut payload = serde_json::to_value(&response)?;
+        if let Some(fields) = payload.as_object_mut() {
+            fields.insert(FETCHED_AT.to_owned(), unix_millis().into());
+        }
+
+        if let Err(error) = self
+            .cache
+            .set(CACHE_KEY, payload.to_string(), self.cache_ttl)
+            .await
+        {
             log::warn!("zenmanage: failed to write the rules cache: {error}");
         }
 
@@ -1177,6 +1238,58 @@ mod tests {
 
         let cached = cache.get(CACHE_KEY).await.expect("get").expect("entry");
         assert!(cached.contains("new-dashboard"));
+    }
+
+    /// A cache holding rules fetched `age` ago, which it never expires itself.
+    async fn cache_aged(age: Duration) -> SharedCache {
+        let mut payload = serde_json::to_value(RulesResponse {
+            version: "1".to_owned(),
+            flags: vec![flag("new-dashboard", false)],
+        })
+        .expect("payload");
+        payload[FETCHED_AT] = (unix_millis() - age.as_millis() as u64).into();
+
+        let cache: SharedCache = Arc::new(MemoryCache::new());
+        cache
+            .set(CACHE_KEY, payload.to_string(), HOUR * 24)
+            .await
+            .expect("seed");
+        cache
+    }
+
+    #[tokio::test]
+    async fn rules_from_the_cache_expire_when_the_original_ttl_does() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let cache = cache_aged(HOUR - Duration::from_millis(200)).await;
+        let manager = FlagManager::new(api_client.clone(), cache, RuleEngine, HOUR);
+
+        assert!(!is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_cache_entry_is_replaced_from_the_api() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let cache = cache_aged(HOUR * 2).await;
+        let manager = FlagManager::new(api_client.clone(), cache, RuleEngine, HOUR);
+
+        assert!(is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_cache_entry_is_used_when_the_api_fails() {
+        let api_client = ScriptedApiClient::new(vec![None]);
+        let cache = cache_aged(HOUR * 2).await;
+        let manager = FlagManager::new(api_client.clone(), cache, RuleEngine, HOUR);
+
+        assert!(!is_enabled(&manager).await);
+        assert!(!is_enabled(&manager).await);
+        assert_eq!(api_client.fetches(), 1);
     }
 
     /// A cache whose every call fails.
