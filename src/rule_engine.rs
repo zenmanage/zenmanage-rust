@@ -38,9 +38,12 @@ impl RuleEngine {
         let operator = normalize_operator(&clause.operator);
 
         match clause.attribute.as_str() {
-            "context" | "segment" => {
-                evaluate_membership(&operator, &context_targets(clause.value.as_ref()), context)
-            }
+            selector @ ("context" | "segment") => evaluate_membership(
+                selector,
+                &operator,
+                &context_targets(clause.value.as_ref()),
+                context,
+            ),
             _ => self.evaluate_attribute_clause(clause, &operator, context),
         }
     }
@@ -116,9 +119,19 @@ fn normalize_operator(operator: &str) -> String {
 }
 
 /// Compares the context's identifier with the targets of its own type (a target
-/// without a type applies to every type). A context without an identifier, or
-/// without any target of its type, never matches, negated or not.
-fn evaluate_membership(operator: &str, targets: &[RuleContextTarget], context: &Context) -> bool {
+/// without a type applies to every type). A context without an identifier never
+/// matches, negated or not.
+///
+/// A segment's targets are its member list, so `equal` and `in` match any member
+/// and `notequal` and `notin` match everyone else, including when no member is of
+/// the context's type. Otherwise a rule without a target of the context's type
+/// never matches.
+fn evaluate_membership(
+    selector: &str,
+    operator: &str,
+    targets: &[RuleContextTarget],
+    context: &Context,
+) -> bool {
     let Some(identifier) = context
         .identifier
         .as_deref()
@@ -137,6 +150,14 @@ fn evaluate_membership(operator: &str, targets: &[RuleContextTarget], context: &
         })
         .map(|target| target.identifier.as_str())
         .collect();
+
+    if selector == "segment" {
+        match operator {
+            "equal" | "in" => return applicable.contains(&identifier),
+            "notequal" | "notin" => return !applicable.contains(&identifier),
+            _ => {}
+        }
+    }
 
     compare(operator, &[identifier], &applicable)
 }
@@ -499,10 +520,62 @@ mod tests {
     }
 
     #[test]
-    fn empty_target_list_never_matches() {
-        for operator in ["in", "notin"] {
-            assert!(!matches(&user(), "segment", operator, json!([])));
-            assert!(!matches(&user(), "context", operator, json!([])));
+    fn empty_context_target_list_never_matches() {
+        for operator in ["equal", "notequal", "in", "notin"] {
+            assert!(
+                !matches(&user(), "context", operator, json!([])),
+                "{operator}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_counts_every_member() {
+        let members = json!([
+            {"identifier": "a", "type": "user"},
+            {"identifier": "b", "type": "user"},
+            {"identifier": "c", "type": null}
+        ]);
+
+        for identifier in ["a", "b", "c", "z"] {
+            let context = Context::single("user", identifier, None::<String>);
+            let member = identifier != "z";
+
+            for operator in ["equal", "in"] {
+                assert_eq!(
+                    matches(&context, "segment", operator, members.clone()),
+                    member,
+                    "{operator} {identifier}"
+                );
+            }
+            for operator in ["notequal", "notin"] {
+                assert_eq!(
+                    matches(&context, "segment", operator, members.clone()),
+                    !member,
+                    "{operator} {identifier}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn segment_without_an_applicable_member_contains_nobody() {
+        let organization = Context::single("organization", "user-1", None::<String>);
+        let user_only = json!([{"identifier": "user-1", "type": "user"}]);
+
+        for (context, members) in [(user(), json!([])), (organization, user_only)] {
+            for operator in ["equal", "in"] {
+                assert!(
+                    !matches(&context, "segment", operator, members.clone()),
+                    "{operator}"
+                );
+            }
+            for operator in ["notequal", "notin"] {
+                assert!(
+                    matches(&context, "segment", operator, members.clone()),
+                    "{operator}"
+                );
+            }
         }
     }
 
