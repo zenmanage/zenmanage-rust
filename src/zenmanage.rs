@@ -66,3 +66,98 @@ impl Zenmanage {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        cache::CacheBackend,
+        config::ConfigBuilder,
+        test_server::{Reply, TestServer},
+    };
+
+    use super::*;
+
+    const RULES: &str = r#"{"version":"1","flags":[{"version":"1","type":"boolean","key":"new-ui","name":"New UI","target":{"value":{"value":{"boolean":true}}},"rules":[]}]}"#;
+
+    async fn api() -> TestServer {
+        TestServer::start(|base, _, request| {
+            let body = if request.starts_with("GET /v1/flag-json ") {
+                format!(r#"{{"data":{{"cdn":"{base}","path":"/rules.json"}}}}"#)
+            } else if request.starts_with("GET /rules.json ") {
+                RULES.to_owned()
+            } else {
+                String::new()
+            };
+            Reply::Status(200, body)
+        })
+        .await
+    }
+
+    fn builder(endpoint: &str) -> ConfigBuilder {
+        ConfigBuilder::create()
+            .with_environment_token("srv_test")
+            .with_api_endpoint(endpoint)
+    }
+
+    async fn evaluate_twice(config: Config) {
+        let sdk = Zenmanage::new(config).expect("sdk");
+
+        for _ in 0..2 {
+            let flag = sdk
+                .flags()
+                .single("new-ui", None::<bool>)
+                .await
+                .expect("flag");
+            assert!(flag.is_enabled());
+        }
+        sdk.flags().flush_usage().await;
+    }
+
+    #[tokio::test]
+    async fn evaluates_and_reports_with_every_cache_backend() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/test-cache-{}", std::process::id()));
+
+        for backend in [
+            CacheBackendType::Memory,
+            CacheBackendType::FileSystem,
+            CacheBackendType::Null,
+        ] {
+            let server = api().await;
+            let config = builder(&server.url)
+                .with_cache_backend(backend)
+                .with_cache_directory(&directory)
+                .build()
+                .expect("config");
+
+            evaluate_twice(config).await;
+
+            // Metadata and rules once, then a usage report per evaluation.
+            assert_eq!(server.requests().len(), 4);
+        }
+
+        assert!(directory.join("zenmanage_rules.json").exists());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn a_custom_cache_replaces_the_built_in_one() {
+        let server = api().await;
+        let cache = Arc::new(MemoryCache::new());
+        let config = builder(&server.url)
+            .with_cache(cache.clone())
+            .build()
+            .expect("config");
+
+        evaluate_twice(config).await;
+
+        assert!(cache.get("zenmanage_rules").await.expect("get").is_some());
+    }
+
+    #[test]
+    fn rejects_a_configuration_that_cannot_reach_an_api() {
+        let config = builder("not a url").build().expect("config");
+
+        assert!(Zenmanage::new(config).is_err());
+    }
+}
