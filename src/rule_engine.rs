@@ -38,12 +38,17 @@ impl RuleEngine {
         let operator = normalize_operator(&clause.operator);
 
         match clause.attribute.as_str() {
-            selector @ ("context" | "segment") => evaluate_membership(
-                selector,
-                &operator,
-                &context_targets(clause.value.as_ref()),
-                context,
-            ),
+            selector @ ("context" | "segment") => {
+                let value = clause.value.as_ref();
+                let targets = context_targets(value);
+                // A missing or unreadable member list isn't an empty segment: nothing
+                // matches it.
+                if selector == "segment" && !is_member_list(value, targets.len()) {
+                    return false;
+                }
+
+                evaluate_membership(selector, &operator, &targets, context)
+            }
             _ => self.evaluate_attribute_clause(clause, &operator, context),
         }
     }
@@ -187,6 +192,15 @@ fn attribute_targets(value: Option<&serde_json::Value>) -> Vec<String> {
         Some(serde_json::Value::Array(items)) => items.iter().filter_map(scalar).collect(),
         Some(other) => scalar(other).into_iter().collect(),
         None => Vec::new(),
+    }
+}
+
+/// Whether every entry of a segment condition's value was read as a member.
+fn is_member_list(value: Option<&serde_json::Value>, read: usize) -> bool {
+    match value {
+        Some(serde_json::Value::Array(items)) => items.len() == read,
+        Some(_) => read == 1,
+        None => false,
     }
 }
 
@@ -555,6 +569,34 @@ mod tests {
                     "{operator} {identifier}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn segment_without_a_readable_member_list_never_matches() {
+        let unreadable = [
+            json!(null),
+            json!(7),
+            json!([7]),
+            json!([null]),
+            json!([{"id": "user-1"}]),
+            json!([{"identifier": "z", "type": "user"}, {}]),
+        ];
+
+        for operator in ["equal", "notequal", "in", "notin"] {
+            for members in &unreadable {
+                assert!(
+                    !matches(&user(), "segment", operator, members.clone()),
+                    "{operator} {members}"
+                );
+            }
+
+            let mut missing = rule_with_clause("segment", operator, json!([]));
+            missing.clauses.as_mut().unwrap()[0].value = None;
+            assert!(
+                RuleEngine.evaluate(&[missing], &user()).is_none(),
+                "{operator} missing"
+            );
         }
     }
 
