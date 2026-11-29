@@ -1,6 +1,6 @@
 # Zenmanage Rust SDK
 
-[![CI](https://github.com/zenmanage/zenmanage-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/zenmanage/zenmanage-rust/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenmanage.svg)](https://crates.io/crates/zenmanage) [![docs.rs](https://docs.rs/zenmanage/badge.svg)](https://docs.rs/zenmanage) [![License](https://img.shields.io/crates/l/zenmanage.svg)](LICENSE) [![Codacy Badge](https://app.codacy.com/project/badge/Grade/50c9422648e34079a9b65b2893ad357c)](https://app.codacy.com/gh/zenmanage/zenmanage-rust/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
+[![CI](https://github.com/zenmanage/zenmanage-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/zenmanage/zenmanage-rust/actions/workflows/ci.yml) [![Version](https://img.shields.io/crates/v/zenmanage.svg)](https://crates.io/crates/zenmanage) [![License](https://img.shields.io/github/license/zenmanage/zenmanage-rust)](LICENSE) [![Codacy Badge](https://app.codacy.com/project/badge/Grade/50c9422648e34079a9b65b2893ad357c)](https://app.codacy.com/gh/zenmanage/zenmanage-rust/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade) [![docs.rs](https://docs.rs/zenmanage/badge.svg)](https://docs.rs/zenmanage)
 
 Add feature flags to your Rust services. Rules are fetched once and evaluated in your process, so reading a flag doesn't call the API for an answer.
 

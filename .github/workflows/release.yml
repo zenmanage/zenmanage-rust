@@ -57,6 +57,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: needs.state.outputs.published == 'false'
+        with:
+          toolchain: stable
 
       - name: Publish to crates.io
         id: publish
