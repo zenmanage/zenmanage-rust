@@ -17,10 +17,25 @@ Add feature flags to your Rust services. Rules are fetched once and evaluated in
 - A `tokio` runtime
 - A server key (`srv_...`). This SDK is for servers, so client (`cli_`) and mobile (`mob_`) keys are rejected.
 
+## Documentation
+
+- [Rust quickstart](https://zenmanage.com/developers/quickstarts/rust/): install, context targeting, defaults, caching,
+  and Axum, Actix Web, and Rocket, step by step
+- [API reference on docs.rs](https://docs.rs/zenmanage): every public type and method of the crate
+- [SDKs and integrations](https://zenmanage.com/developers/sdks/): every Zenmanage SDK and its install command
+- [Zenmanage documentation](https://zenmanage.com/developers/): the public API reference, targeting guides, and the rest
+  of the developer docs
+
 ## Installation
 
 ```bash
 cargo add zenmanage
+```
+
+`#[tokio::main]`, which the example below uses, needs two `tokio` features that the SDK doesn't turn on:
+
+```bash
+cargo add tokio --features macros,rt-multi-thread
 ```
 
 With a web framework integration:
