@@ -128,9 +128,12 @@ fn normalize_operator(operator: &str) -> String {
 /// matches, negated or not.
 ///
 /// A segment's targets are its member list, so `equal` and `in` match any member
-/// and `notequal` and `notin` match everyone else, including when no member is of
-/// the context's type. Otherwise a rule without a target of the context's type
-/// never matches.
+/// and `notequal` and `notin` match everyone else, including for an empty segment
+/// or when no member is of the context's type.
+///
+/// A context condition without any target never matches. When it has targets but
+/// none of the context's type, `notequal` and `notin` match and every other
+/// operator doesn't.
 fn evaluate_membership(
     selector: &str,
     operator: &str,
@@ -162,6 +165,12 @@ fn evaluate_membership(
             "notequal" | "notin" => return !applicable.contains(&identifier),
             _ => {}
         }
+    }
+
+    // When every target is of another type the context isn't one of them, so
+    // `equal` and `in` don't match and their opposites do.
+    if applicable.is_empty() {
+        return !targets.is_empty() && matches!(operator, "notequal" | "notin");
     }
 
     compare(operator, &[identifier], &applicable)
@@ -487,16 +496,226 @@ mod tests {
         }
     }
 
+    /// Evaluates a condition in the shape the CDN delivers it.
+    fn matches_delivered(context: &Context, condition: serde_json::Value) -> bool {
+        let mut rule = rule_with_clause("unused", "equal", json!(null));
+        rule.clauses = Some(vec![
+            serde_json::from_value(condition).expect("a condition"),
+        ]);
+
+        RuleEngine.evaluate(&[rule], context).is_some()
+    }
+
+    /// Contexts without an identifier, including an empty one that bypassed
+    /// [`Context::with_identifier`].
+    fn unidentified() -> [Context; 4] {
+        let mut empty = Context::new("user");
+        empty.identifier = Some(String::new());
+
+        [
+            Context::new("user"),
+            Context::single("user", "", None::<String>),
+            empty,
+            serde_json::from_value(json!({"type": "user", "identifier": ""})).unwrap(),
+        ]
+    }
+
     #[test]
-    fn context_target_of_another_type_never_matches() {
+    fn negated_attribute_rules_match_only_when_no_value_does() {
+        let context = user_with("groups", vec!["staff", "beta"]);
+
+        for (comparer, values, expected) in [
+            ("in", json!(["staff"]), true),
+            ("notin", json!(["staff"]), false),
+            ("notin", json!(["ops"]), true),
+            ("notin", json!(["ops", "beta"]), false),
+            ("equal", json!(["staff"]), true),
+            ("equal", json!(["beta"]), true),
+            ("notequal", json!(["beta"]), false),
+            ("notequal", json!(["ops"]), true),
+            ("contains", json!(["bet"]), true),
+            ("notcontains", json!(["bet"]), false),
+            ("notcontains", json!(["ops"]), true),
+            ("startswith", json!(["bet"]), true),
+            ("notstartswith", json!(["bet"]), false),
+            ("notstartswith", json!(["ops"]), true),
+            ("endswith", json!(["aff"]), true),
+            ("notendswith", json!(["aff"]), false),
+            ("notendswith", json!(["ops"]), true),
+        ] {
+            let condition = json!({
+                "selector": "attribute",
+                "selector_subtype": "groups",
+                "comparer": comparer,
+                "values": values,
+            });
+
+            assert_eq!(
+                matches_delivered(&context, condition.clone()),
+                expected,
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_attribute_without_values_reads_like_a_missing_one() {
+        for context in [user(), user_with("groups", vec![])] {
+            for operator in [
+                "notequal",
+                "notin",
+                "notcontains",
+                "notstartswith",
+                "notendswith",
+                "isnull",
+            ] {
+                assert!(
+                    matches(&context, "groups", operator, json!(["staff"])),
+                    "{operator}"
+                );
+            }
+
+            for operator in [
+                "equal",
+                "in",
+                "contains",
+                "startswith",
+                "endswith",
+                "notnull",
+            ] {
+                assert!(
+                    !matches(&context, "groups", operator, json!(["staff"])),
+                    "{operator}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn negated_context_rules_are_the_opposite_of_the_positive_ones() {
+        let targets = json!([{"identifier": "alice", "type": "user"}]);
+
+        for (kind, identifier, listed) in [
+            ("user", "alice", true),
+            ("user", "bob", false),
+            ("organization", "acme", false),
+            ("organization", "alice", false),
+        ] {
+            let context = Context::single(kind, identifier, None::<String>);
+
+            for (comparers, expected) in [
+                (["equal", "in"], listed),
+                (["notequal", "notin"], !listed),
+                (["not_equal", "not_in"], !listed),
+            ] {
+                for comparer in comparers {
+                    let condition =
+                        json!({"selector": "context", "comparer": comparer, "values": targets});
+
+                    assert_eq!(
+                        matches_delivered(&context, condition),
+                        expected,
+                        "{kind} {identifier} {comparer}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn context_rule_whose_targets_are_all_of_other_types_matches_only_negated() {
         let targets = json!([{"identifier": "user-1", "type": "user"}]);
         let organization = Context::single("organization", "user-1", None::<String>);
 
-        for operator in ["equal", "notequal", "in", "notin"] {
+        for operator in ["equal", "in"] {
             assert!(
                 !matches(&organization, "context", operator, targets.clone()),
                 "{operator}"
             );
+        }
+        for operator in ["notequal", "notin"] {
+            assert!(
+                matches(&organization, "context", operator, targets.clone()),
+                "{operator}"
+            );
+        }
+        // Only `notequal` and `notin` gain a match.
+        for operator in [
+            "contains",
+            "notcontains",
+            "startswith",
+            "notstartswith",
+            "endswith",
+            "notendswith",
+        ] {
+            assert!(
+                !matches(&organization, "context", operator, targets.clone()),
+                "{operator}"
+            );
+        }
+    }
+
+    #[test]
+    fn notin_never_matches_a_listed_context() {
+        let targets = json!([
+            {"identifier": "alice", "type": "user"},
+            {"identifier": "bob", "type": "user"}
+        ]);
+
+        for identifier in ["alice", "bob"] {
+            let context = Context::single("user", identifier, None::<String>);
+
+            assert!(
+                !matches(&context, "context", "notin", targets.clone()),
+                "{identifier}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_context_without_an_identifier_matches_no_context_or_segment_rule() {
+        let user_target = json!([{"identifier": "alice", "type": "user"}]);
+        let organization_target = json!([{"identifier": "acme", "type": "organization"}]);
+
+        for context in unidentified() {
+            for selector in ["context", "segment"] {
+                for comparer in ["equal", "in", "notequal", "notin"] {
+                    for values in [&user_target, &organization_target, &json!([])] {
+                        let condition =
+                            json!({"selector": selector, "comparer": comparer, "values": values});
+
+                        assert!(
+                            !matches_delivered(&context, condition.clone()),
+                            "{:?} {condition}",
+                            context.identifier
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_context_rule_without_targets_never_matches() {
+        for context in [
+            Context::single("user", "alice", None::<String>),
+            Context::single("organization", "acme", None::<String>),
+        ] {
+            for comparer in ["equal", "in", "notequal", "notin"] {
+                for condition in [
+                    json!({"selector": "context", "comparer": comparer, "values": []}),
+                    json!({"selector": "context", "comparer": comparer}),
+                    json!({"selector": "context", "comparer": comparer, "values": null}),
+                    json!({"selector": "context", "comparer": comparer, "values": 7}),
+                    json!({"selector": "context", "comparer": comparer, "values": [null]}),
+                    json!({"selector": "context", "comparer": comparer, "values": [{}]}),
+                ] {
+                    assert!(
+                        !matches_delivered(&context, condition.clone()),
+                        "{condition}"
+                    );
+                }
+            }
         }
     }
 

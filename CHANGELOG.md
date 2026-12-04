@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A `context` rule using `notequal` or `notin` now matches a context when none of the rule's targets is of that context's type. With a rule listing the user `alice`, an organization (even one also identified as `alice`) now matches `notin`, because it isn't one of the listed contexts. Before, no `context` rule matched it. A context without an identifier, and a rule without any targets, still match nothing.
+
+  **Check this before upgrading** if you use negated `context` rules and evaluate more than one context type: some contexts will now match a rule they used to skip, and get its value.
+
 ### Documentation
 
 - The README links to the Rust quickstart on zenmanage.com, and lists the `tokio` features its first example needs.
