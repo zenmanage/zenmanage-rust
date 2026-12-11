@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An app that restarts while the API is down now uses the rules it last saved, once they are older than the cache TTL. Before, the cache dropped them when the TTL passed, so the app got the defaults. Rules are now kept for 30 days past the TTL. They are still reloaded from the API once the TTL has passed, and the 30 days only matter when that fails.
+
 ## [1.0.1] - 2026-12-04
 
 ### Fixed

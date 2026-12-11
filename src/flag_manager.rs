@@ -25,6 +25,12 @@ const CACHE_KEY: &str = "zenmanage_rules";
 /// Added to the cached payload so that its age survives the cache.
 const FETCHED_AT: &str = "fetched_at_ms";
 
+/// How long past the TTL the cache keeps the rules. A backend drops an entry
+/// once its lifetime passes, so this is what lets an app that restarts while
+/// the API is down still load the rules it saved. Freshness is judged from the
+/// fetch time stored in the entry, not from this.
+const KEEP_EXPIRED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 /// How long to keep serving expired rules after a reload fails before trying
 /// again, when the cache TTL is longer than this.
 const RELOAD_RETRY: Duration = Duration::from_secs(30);
@@ -332,7 +338,11 @@ impl FlagManager {
 
         if let Err(error) = self
             .cache
-            .set(CACHE_KEY, payload.to_string(), self.cache_ttl)
+            .set(
+                CACHE_KEY,
+                payload.to_string(),
+                self.cache_ttl.saturating_add(KEEP_EXPIRED),
+            )
             .await
         {
             log::warn!("zenmanage: failed to write the rules cache: {error}");
@@ -437,7 +447,7 @@ mod tests {
 
     use crate::{
         api_client::RulesApiClient,
-        cache::{CacheBackend, CacheFuture, memory::MemoryCache},
+        cache::{CacheBackend, CacheFuture, filesystem::FileSystemCache, memory::MemoryCache},
         context::{Attribute, Context},
         rule_engine::RuleEngine,
         types::{FlagData, FlagTarget, FlagType, PrimitiveValue, RuleValue, RulesResponse},
@@ -1290,6 +1300,93 @@ mod tests {
         assert!(!is_enabled(&manager).await);
         assert!(!is_enabled(&manager).await);
         assert_eq!(api_client.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn rules_saved_by_the_sdk_are_used_after_the_ttl_when_the_api_fails() {
+        let cache: SharedCache = Arc::new(MemoryCache::new());
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let before = FlagManager::new(api_client.clone(), cache.clone(), RuleEngine, SHORT);
+        assert!(is_enabled(&before).await);
+        tokio::time::sleep(SHORT * 2).await;
+
+        // A restart: a new manager, the same cache, and the API down.
+        let down = ScriptedApiClient::new(vec![None]);
+        let after = FlagManager::new(down.clone(), cache, RuleEngine, SHORT);
+
+        assert!(is_enabled(&after).await);
+        assert_eq!(down.fetches(), 1);
+    }
+
+    /// A cache directory of this test's own, removed when the test ends, even
+    /// if it fails. The name holds the process id and the clock to the
+    /// nanosecond, so parallel runs don't share one.
+    struct TestDirectory(std::path::PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default();
+            Self(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join(format!(
+                        "zenmanage-rust-restart-{}-{nanos}",
+                        std::process::id()
+                    )),
+            )
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn rules_saved_to_files_are_used_after_the_ttl_when_the_api_fails() {
+        let dir = TestDirectory::new();
+        let cache: SharedCache = Arc::new(FileSystemCache::new(&dir.0));
+        // The file cache counts whole seconds, so a zero TTL is the way to
+        // have the rules past it at once.
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let before = FlagManager::new(api_client, cache.clone(), RuleEngine, Duration::ZERO);
+        assert!(is_enabled(&before).await);
+
+        let down = ScriptedApiClient::new(vec![None]);
+        let after = FlagManager::new(down.clone(), cache, RuleEngine, Duration::ZERO);
+
+        assert!(is_enabled(&after).await);
+        assert_eq!(down.fetches(), 1);
+    }
+
+    #[tokio::test]
+    async fn rules_are_saved_for_longer_than_the_ttl() {
+        let api_client = ScriptedApiClient::new(vec![Some(true)]);
+        let lifetimes = Arc::new(Mutex::new(Vec::new()));
+        let cache: SharedCache = Arc::new(RecordingCache(lifetimes.clone()));
+        let manager = FlagManager::new(api_client, cache, RuleEngine, HOUR);
+
+        assert!(is_enabled(&manager).await);
+
+        assert_eq!(*lifetimes.lock().unwrap(), vec![HOUR + KEEP_EXPIRED]);
+    }
+
+    /// A cache that stores nothing and records the lifetime of each write.
+    struct RecordingCache(Arc<Mutex<Vec<Duration>>>);
+
+    impl CacheBackend for RecordingCache {
+        fn get<'a>(&'a self, _key: &'a str) -> CacheFuture<'a, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn set<'a>(&'a self, _key: &'a str, _value: String, ttl: Duration) -> CacheFuture<'a, ()> {
+            self.0.lock().unwrap().push(ttl);
+            Box::pin(async { Ok(()) })
+        }
     }
 
     /// A cache whose every call fails.
