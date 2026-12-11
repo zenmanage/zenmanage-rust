@@ -1318,12 +1318,38 @@ mod tests {
         assert_eq!(down.fetches(), 1);
     }
 
+    /// A cache directory of this test's own, removed when the test ends, even
+    /// if it fails. The name holds the process id and the clock to the
+    /// nanosecond, so parallel runs don't share one.
+    struct TestDirectory(std::path::PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default();
+            Self(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join(format!(
+                        "zenmanage-rust-restart-{}-{nanos}",
+                        std::process::id()
+                    )),
+            )
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[tokio::test]
     async fn rules_saved_to_files_are_used_after_the_ttl_when_the_api_fails() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("zenmanage-rust-restart-{}", unix_millis()));
-        let cache: SharedCache = Arc::new(FileSystemCache::new(&dir));
+        let dir = TestDirectory::new();
+        let cache: SharedCache = Arc::new(FileSystemCache::new(&dir.0));
         // The file cache counts whole seconds, so a zero TTL is the way to
         // have the rules past it at once.
         let api_client = ScriptedApiClient::new(vec![Some(true)]);
@@ -1335,7 +1361,6 @@ mod tests {
 
         assert!(is_enabled(&after).await);
         assert_eq!(down.fetches(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
