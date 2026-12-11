@@ -180,7 +180,7 @@ for flag in sdk.flags().all().await? {
 
 ## Caching and refreshing
 
-Rules are loaded the first time you need them and used for the cache TTL (one hour by default), counted from when they were fetched, even if they come from a shared cache. The next read after that reloads them. If the reload fails, the SDK keeps using the rules it has and tries again within 30 seconds.
+Rules are loaded the first time you need them and used for the cache TTL (one hour by default), counted from when they were fetched, even if they come from a shared cache. The next read after that reloads them. If the reload fails, the SDK keeps using the rules it has and tries again within 30 seconds. The cache keeps the rules for 30 days past the TTL, so an app that restarts while the API is down loads the rules it last saved instead of falling back to defaults.
 
 To pick up a change right away:
 
