@@ -1320,7 +1320,9 @@ mod tests {
 
     #[tokio::test]
     async fn rules_saved_to_files_are_used_after_the_ttl_when_the_api_fails() {
-        let dir = std::env::temp_dir().join(format!("zenmanage-rust-restart-{}", unix_millis()));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("zenmanage-rust-restart-{}", unix_millis()));
         let cache: SharedCache = Arc::new(FileSystemCache::new(&dir));
         // The file cache counts whole seconds, so a zero TTL is the way to
         // have the rules past it at once.
