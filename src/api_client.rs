@@ -153,9 +153,12 @@ impl ApiClient {
     }
 
     /// Sends a request up to three times, waiting 100ms and then 200ms.
-    /// Connection failures, timeouts and 5xx responses are retried; any other
-    /// response is returned as it is.
-    async fn send_with_retry(request: reqwest::RequestBuilder) -> Result<(StatusCode, Vec<u8>)> {
+    /// Connection failures, timeouts and the statuses `retry_status` accepts are
+    /// retried; any other response is returned as it is.
+    async fn send_with_retry(
+        request: reqwest::RequestBuilder,
+        retry_status: fn(StatusCode) -> bool,
+    ) -> Result<(StatusCode, Vec<u8>)> {
         let mut attempt = 1;
 
         loop {
@@ -169,7 +172,7 @@ impl ApiClient {
             };
 
             let retryable = match &outcome {
-                Ok((status, _)) => status.is_server_error(),
+                Ok((status, _)) => retry_status(*status),
                 Err(_) => true,
             };
 
@@ -193,13 +196,15 @@ impl ApiClient {
 
     /// Fetches `request` and returns the body of a successful response.
     async fn fetch(request: reqwest::RequestBuilder, what: &str) -> Result<Vec<u8>> {
-        let (status, body) =
-            Self::send_with_retry(request)
-                .await
-                .map_err(|error| ZenmanageError::FetchRules {
-                    message: format!("{what} request failed: {error}"),
-                    status_code: None,
-                })?;
+        // A rate limit passes quickly, so a rules request retries it too.
+        let (status, body) = Self::send_with_retry(request, |status| {
+            status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+        })
+        .await
+        .map_err(|error| ZenmanageError::FetchRules {
+            message: format!("{what} request failed: {error}"),
+            status_code: None,
+        })?;
 
         if !status.is_success() {
             return Err(ZenmanageError::FetchRules {
@@ -299,7 +304,8 @@ impl RulesApiClient for ApiClient {
         let key = key.to_owned();
         tokio::spawn(async move {
             let _in_flight = in_flight;
-            match Self::send_with_retry(request).await {
+            // A rate-limited report isn't retried: that would add to the load.
+            match Self::send_with_retry(request, |status| status.is_server_error()).await {
                 Ok((status, _)) if status.is_success() => {}
                 Ok((status, _)) => log::debug!(
                     "zenmanage: usage report for \"{key}\" failed with status {}",
@@ -492,19 +498,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn does_not_retry_a_rejected_key() {
-        let server = TestServer::start(|_, _, _| Reply::Status(401, String::new())).await;
+    async fn retries_a_rate_limit_on_both_rules_requests() {
+        let server = TestServer::start(|base, position, request| match position {
+            0 | 2 => Reply::Status(429, String::new()),
+            _ => serve_rules(base, request),
+        })
+        .await;
+
+        client(&server.url).get_rules().await.expect("rules");
+
+        assert_eq!(server.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_a_rate_limit_after_three_attempts() {
+        let server = TestServer::start(|_, _, _| Reply::Status(429, String::new())).await;
 
         let error = client(&server.url).get_rules().await.unwrap_err();
 
         assert!(matches!(
             error,
             ZenmanageError::FetchRules {
-                status_code: Some(401),
+                status_code: Some(429),
                 ..
             }
         ));
-        assert_eq!(server.requests().len(), 1);
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_a_rejected_request() {
+        for status in [401, 403, 404] {
+            let server =
+                TestServer::start(move |_, _, _| Reply::Status(status, String::new())).await;
+
+            let error = client(&server.url).get_rules().await.unwrap_err();
+
+            assert!(matches!(
+                error,
+                ZenmanageError::FetchRules {
+                    status_code: Some(code),
+                    ..
+                } if code == status
+            ));
+            assert_eq!(server.requests().len(), 1, "status {status}");
+        }
     }
 
     #[tokio::test]
@@ -597,7 +635,7 @@ mod tests {
 
     #[tokio::test]
     async fn usage_report_retries_server_errors_only() {
-        for (status, attempts) in [(502, 3), (400, 1)] {
+        for (status, attempts) in [(502, 3), (400, 1), (429, 1)] {
             let server =
                 TestServer::start(move |_, _, _| Reply::Status(status, String::new())).await;
 
