@@ -1,6 +1,6 @@
 [package]
 name = "zenmanage"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 rust-version = "1.88"
 description = "Official Zenmanage feature flags SDK for Rust"
