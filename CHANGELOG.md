@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-13
+
 ### Fixed
 
 - A rules request that answers 429 (rate limited) is now tried up to 3 times, as server errors and failed connections already were. Before, the first 429 gave the app its saved rules or the defaults. Usage reports are not retried on a 429.
