@@ -1549,6 +1549,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rollout_percentage_outside_0_to_100_is_clamped() {
+        // Bucket 3 and bucket 54 of 100 for the salt `abc123`.
+        for (percentage, inside, outside) in [
+            ("150", "rollout", "rollout"),
+            ("100.5", "rollout", "rollout"),
+            ("54.9", "rollout", "base"),
+            ("-50", "base", "base"),
+            ("-0.5", "base", "base"),
+        ] {
+            let raw_payload = format!(
+                r#"{{
+                    "version": "1",
+                    "flags": [{{
+                        "version": "1",
+                        "type": "string",
+                        "key": "stage",
+                        "name": "stage",
+                        "target": {{ "value": {{ "value": {{ "string": "base" }} }} }},
+                        "rules": [],
+                        "rollout": {{
+                            "percentage": {percentage},
+                            "salt": "abc123",
+                            "status": "active",
+                            "target": {{ "value": {{ "value": {{ "string": "rollout" }} }} }},
+                            "rules": []
+                        }}
+                    }}]
+                }}"#
+            );
+            let response: RulesResponse = serde_json::from_str(&raw_payload).expect("payload");
+            let manager = FlagManager::new(
+                Arc::new(FakeApiClient::new(response)),
+                Arc::new(MemoryCache::new()),
+                RuleEngine,
+                HOUR,
+            );
+
+            for (identifier, expected) in [("ctx-beta", inside), ("ctx-alpha", outside)] {
+                let flag = manager
+                    .clone()
+                    .with_context(Context::single("user", identifier, None::<String>))
+                    .single("stage", Some("default"))
+                    .await
+                    .unwrap_or_else(|error| panic!("{percentage} for {identifier}: {error}"));
+                assert_eq!(flag.as_string(), expected, "{percentage} for {identifier}");
+            }
+
+            let anonymous = manager
+                .single("stage", Some("default"))
+                .await
+                .expect("flag");
+            assert_eq!(
+                anonymous.as_string(),
+                "base",
+                "{percentage} without a context"
+            );
+            assert_eq!(manager.all().await.expect("all flags").len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn refresh_rules_still_surfaces_its_own_failure() {
         // Explicit refreshes must keep surfacing their own failure — only
         // single()'s implicit load falls back silently to defaults.

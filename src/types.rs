@@ -196,7 +196,9 @@ pub struct RolloutData {
     /// The rules applied inside the rollout.
     #[serde(default)]
     pub rules: Vec<Rule>,
-    /// How many of every 100 identifiers are included.
+    /// How many of every 100 identifiers are included. Read from 0 to 100: a
+    /// number outside that range is held to it, and a fraction is cut off.
+    #[serde(deserialize_with = "deserialize_percentage")]
     pub percentage: u8,
     /// Mixed into the hash so each rollout picks its own identifiers.
     pub salt: String,
@@ -234,6 +236,13 @@ pub struct RulesResponse {
     /// The flags. One that can't be read is left out.
     #[serde(deserialize_with = "deserialize_flags")]
     pub flags: Vec<FlagData>,
+}
+
+fn deserialize_percentage<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(f64::deserialize(deserializer)?.clamp(0.0, 100.0) as u8)
 }
 
 /// Parses flags one at a time so that a single flag this release can't read

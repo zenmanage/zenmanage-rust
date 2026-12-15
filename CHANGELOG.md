@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A rollout percentage outside 0 to 100 in the rules is now held to that range: below 0 nobody is in the rollout, above 100 everyone with a context identifier is. Before, a value above 100 made `single()` and `all()` return an error, even with a default, and a value below 0 made the flag unreadable, so the app got its default. A percentage with a fraction is now read with the fraction cut off, where before the flag couldn't be read.
+
 ## [1.0.3] - 2026-12-13
 
 ### Fixed
