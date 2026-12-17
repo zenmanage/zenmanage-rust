@@ -399,8 +399,10 @@ impl FlagManager {
             .collect()
     }
 
-    /// The flag as `self.context` is served it, or `None` when the value the rollout and the
-    /// rules chose is one this release can't read for the flag's type, so the flag is missing.
+    /// The flag as `self.context` is served it, or `None` when the flag has no value for this
+    /// context, so the flag is missing: it has no value of its own and the context is outside
+    /// its rollout, or the value the rollout and the rules chose is one this release can't read
+    /// for the flag's type.
     fn evaluate_flag(&self, flag: Flag) -> Result<Option<Flag>> {
         let (target, rules) = if let Some(rollout) = flag.rollout() {
             let in_bucket = is_in_bucket(
@@ -410,12 +412,18 @@ impl FlagManager {
             )?;
 
             if in_bucket {
-                (rollout.target.clone(), rollout.rules.clone())
+                (Some(rollout.target.clone()), rollout.rules.clone())
             } else {
-                (flag.target().clone(), flag.rules().to_vec())
+                (flag.target().cloned(), flag.rules().to_vec())
             }
         } else {
-            (flag.target().clone(), flag.rules().to_vec())
+            (flag.target().cloned(), flag.rules().to_vec())
+        };
+
+        // A flag whose only published value is in its rollout has nothing to serve outside it,
+        // and the rules on that missing value are not evaluated.
+        let Some(target) = target else {
+            return Ok(None);
         };
 
         let chosen = match self.rule_engine.evaluate(&rules, &self.context) {
@@ -446,7 +454,7 @@ impl FlagManager {
 
     fn flag_with_target(&self, flag: Flag, target: FlagTarget) -> Flag {
         let mut data = flag.into_data();
-        data.target = target;
+        data.target = Some(target);
         Flag::from_data(data)
     }
 
@@ -558,7 +566,7 @@ mod tests {
             flag_type: FlagType::Boolean,
             key: key.to_owned(),
             name: key.to_owned(),
-            target: FlagTarget {
+            target: Some(FlagTarget {
                 version: None,
                 expired_at: None,
                 published_at: None,
@@ -572,7 +580,7 @@ mod tests {
                         json: None,
                     },
                 },
-            },
+            }),
             rules: Vec::new(),
             rollout: None,
         }
@@ -1675,15 +1683,15 @@ mod tests {
             wrappers
         }
 
-        fn target(wrapper: &Value) -> Value {
+        pub(super) fn target(wrapper: &Value) -> Value {
             json!({"version": "tar_1", "value": {"version": "val_1", "value": wrapper}})
         }
 
-        fn string_flag(key: &str, value: &str) -> Value {
+        pub(super) fn string_flag(key: &str, value: &str) -> Value {
             flag_json(key, "string", &json!({"string": value}))
         }
 
-        fn flag_json(key: &str, flag_type: &str, wrapper: &Value) -> Value {
+        pub(super) fn flag_json(key: &str, flag_type: &str, wrapper: &Value) -> Value {
             json!({
                 "version": "fla_1",
                 "type": flag_type,
@@ -1694,7 +1702,7 @@ mod tests {
             })
         }
 
-        fn rule(position: i32, country: &str, wrapper: &Value) -> Value {
+        pub(super) fn rule(position: i32, country: &str, wrapper: &Value) -> Value {
             json!({
                 "version": format!("rul_{position}"),
                 "position": position,
@@ -1708,12 +1716,12 @@ mod tests {
             })
         }
 
-        fn with_rules(mut flag: Value, rules: Vec<Value>) -> Value {
+        pub(super) fn with_rules(mut flag: Value, rules: Vec<Value>) -> Value {
             flag["rules"] = Value::Array(rules);
             flag
         }
 
-        fn with_rollout(
+        pub(super) fn with_rollout(
             mut flag: Value,
             percentage: u32,
             wrapper: &Value,
@@ -1729,16 +1737,16 @@ mod tests {
             flag
         }
 
-        fn response(flags: Vec<Value>) -> RulesResponse {
+        pub(super) fn response(flags: Vec<Value>) -> RulesResponse {
             serde_json::from_value(json!({"version": "1", "flags": flags})).expect("payload")
         }
 
-        fn user(country: &str) -> Context {
+        pub(super) fn user(country: &str) -> Context {
             Context::single("user", "user-1", None::<String>)
                 .add_attribute(Attribute::new("country", vec![country]))
         }
 
-        fn manager(response: RulesResponse) -> (FlagManager, Arc<FakeApiClient>) {
+        pub(super) fn manager(response: RulesResponse) -> (FlagManager, Arc<FakeApiClient>) {
             let api_client = Arc::new(FakeApiClient::new(response));
             let manager = FlagManager::new(
                 api_client.clone(),
@@ -1751,7 +1759,7 @@ mod tests {
 
         /// The manager as it is when the file went through the cache first: the rules are read
         /// back from what the first manager saved, and the API is never asked.
-        async fn through_the_cache(response: RulesResponse) -> FlagManager {
+        pub(super) async fn through_the_cache(response: RulesResponse) -> FlagManager {
             let cache: SharedCache = Arc::new(MemoryCache::new());
             let first = FlagManager::new(
                 Arc::new(FakeApiClient::new(response)),
@@ -1769,7 +1777,7 @@ mod tests {
             )
         }
 
-        async fn keys(manager: &FlagManager) -> Vec<String> {
+        pub(super) async fn keys(manager: &FlagManager) -> Vec<String> {
             manager
                 .all()
                 .await
@@ -1779,7 +1787,7 @@ mod tests {
                 .collect()
         }
 
-        async fn served(manager: &FlagManager, key: &str) -> String {
+        pub(super) async fn served(manager: &FlagManager, key: &str) -> String {
             manager
                 .single(key, Some("fallback"))
                 .await
@@ -1788,7 +1796,7 @@ mod tests {
         }
 
         /// Both ways the rules can arrive: from the API, and read back from the cache.
-        async fn both_sources(response: RulesResponse) -> Vec<FlagManager> {
+        pub(super) async fn both_sources(response: RulesResponse) -> Vec<FlagManager> {
             vec![
                 manager(response.clone()).0,
                 through_the_cache(response).await,
@@ -2055,6 +2063,254 @@ mod tests {
                 .collect();
             assert_eq!(lines.len(), 1, "{lines:?}");
             assert!(lines[0].starts_with("DEBUG"), "{lines:?}");
+        }
+    }
+
+    /// A flag with no value of its own, with a value only in its rollout, is served inside the
+    /// rollout and is missing outside it.
+    mod rollout_only_flag {
+        use serde_json::{Value, json};
+
+        use super::unreadable_value::{
+            both_sources, flag_json, keys, response, rule, served, string_flag, with_rollout,
+            with_rules,
+        };
+        use super::*;
+
+        /// Everything a rules file can hold for a flag with no value of its own.
+        fn no_base_targets() -> Vec<Value> {
+            vec![
+                json!([]),
+                json!({}),
+                Value::Null,
+                json!({"version": "tar_1"}),
+                json!({"version": "tar_1", "value": []}),
+                json!({"version": "tar_1", "value": {"version": "val_1"}}),
+                json!({"version": "tar_1", "value": {"version": "val_1", "value": {}}}),
+                json!({"version": "tar_1", "value": {"version": "val_1", "value": null}}),
+            ]
+        }
+
+        /// A flag of type string with no value of its own and the given rollout.
+        fn rollout_only(base: &Value, percentage: u32, rules: Vec<Value>) -> Value {
+            let mut flag = with_rollout(
+                string_flag("new-flag", "unused"),
+                percentage,
+                &json!({"string": "rolled-out"}),
+                rules,
+            );
+            flag["target"] = base.clone();
+            flag
+        }
+
+        /// An identifier inside a 50% rollout with the salt the helpers use, and one outside.
+        fn identifiers() -> (String, String) {
+            let find = |wanted: bool| {
+                (0..1000)
+                    .map(|n| format!("user-{n}"))
+                    .find(|id| is_in_bucket("salt", Some(id), 50).unwrap() == wanted)
+                    .expect("an identifier in each half")
+            };
+            (find(true), find(false))
+        }
+
+        fn identified(id: &str, country: &str) -> Context {
+            Context::single("user", id, None::<String>)
+                .add_attribute(Attribute::new("country", vec![country]))
+        }
+
+        #[tokio::test]
+        async fn it_is_served_inside_the_rollout_and_missing_outside_it() {
+            let (inside, outside) = identifiers();
+
+            for base in no_base_targets() {
+                let payload = vec![
+                    rollout_only(&base, 50, vec![]),
+                    string_flag("healthy", "on"),
+                ];
+
+                for manager in both_sources(response(payload)).await {
+                    let inside = manager.clone().with_context(identified(&inside, "US"));
+                    let outside = manager.clone().with_context(identified(&outside, "US"));
+
+                    assert_eq!(served(&inside, "new-flag").await, "rolled-out", "{base}");
+                    assert_eq!(
+                        inside
+                            .single("new-flag", Option::<FlagValue>::None)
+                            .await
+                            .expect("flag")
+                            .as_string(),
+                        "rolled-out",
+                        "{base}"
+                    );
+                    assert_eq!(keys(&inside).await, ["new-flag", "healthy"], "{base}");
+
+                    assert_eq!(served(&outside, "new-flag").await, "fallback", "{base}");
+                    assert!(
+                        outside
+                            .single("new-flag", Option::<FlagValue>::None)
+                            .await
+                            .is_err(),
+                        "{base}"
+                    );
+                    assert_eq!(keys(&outside).await, ["healthy"], "{base}");
+                    assert_eq!(served(&outside, "healthy").await, "on", "{base}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_context_with_no_identifier_gets_the_default() {
+            let payload = vec![
+                rollout_only(&json!([]), 100, vec![]),
+                string_flag("healthy", "on"),
+            ];
+
+            for manager in both_sources(response(payload)).await {
+                assert_eq!(served(&manager, "new-flag").await, "fallback");
+                assert_eq!(keys(&manager).await, ["healthy"]);
+            }
+        }
+
+        #[tokio::test]
+        async fn everyone_with_an_identifier_is_inside_at_100_and_nobody_at_0() {
+            let (_, outside) = identifiers();
+
+            for manager in both_sources(response(vec![rollout_only(&json!([]), 100, vec![])])).await
+            {
+                let manager = manager.with_context(identified(&outside, "US"));
+                assert_eq!(served(&manager, "new-flag").await, "rolled-out");
+            }
+            for manager in both_sources(response(vec![rollout_only(&json!([]), 0, vec![])])).await {
+                let manager = manager.with_context(identified("user-1", "US"));
+                assert_eq!(served(&manager, "new-flag").await, "fallback");
+                assert!(keys(&manager).await.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn the_rules_of_the_rollout_apply_inside_it() {
+            let (inside, _) = identifiers();
+            let flag = rollout_only(
+                &json!([]),
+                100,
+                vec![rule(1, "US", &json!({"string": "rollout-us"}))],
+            );
+
+            for manager in both_sources(response(vec![flag])).await {
+                let us = manager.clone().with_context(identified(&inside, "US"));
+                let ca = manager.with_context(identified(&inside, "CA"));
+
+                assert_eq!(served(&us, "new-flag").await, "rollout-us");
+                assert_eq!(served(&ca, "new-flag").await, "rolled-out");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_rules_of_the_flag_itself_are_not_evaluated_outside_the_rollout() {
+            let (_, outside) = identifiers();
+            let flag = with_rules(
+                rollout_only(&json!([]), 50, vec![]),
+                vec![rule(1, "US", &json!({"string": "base-rule"}))],
+            );
+
+            for manager in both_sources(response(vec![flag])).await {
+                let manager = manager.with_context(identified(&outside, "US"));
+
+                assert_eq!(served(&manager, "new-flag").await, "fallback");
+                assert!(keys(&manager).await.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_rollout_value_it_cannot_read_still_makes_the_flag_missing() {
+            let (inside, _) = identifiers();
+            let mut flag = rollout_only(&json!([]), 100, vec![]);
+            flag["rollout"]["target"] = json!({"value": {"value": {"duration": "PT5S"}}});
+
+            for manager in both_sources(response(vec![flag])).await {
+                let manager = manager.with_context(identified(&inside, "US"));
+
+                assert_eq!(served(&manager, "new-flag").await, "fallback");
+                assert!(keys(&manager).await.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_flag_with_no_value_and_no_usable_rollout_is_dropped() {
+            let mut without_value = rollout_only(&json!([]), 100, vec![]);
+            without_value["rollout"]["target"] = json!([]);
+            let mut without_rollout = flag_json("bare", "string", &json!({}));
+            without_rollout["target"] = json!([]);
+            let payload = vec![without_value, without_rollout, string_flag("healthy", "on")];
+
+            for manager in both_sources(response(payload)).await {
+                assert_eq!(keys(&manager).await, ["healthy"]);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_readable_base_with_a_rollout_that_has_no_value_is_still_dropped() {
+            let (inside, outside) = identifiers();
+            let mut flag = with_rollout(
+                string_flag("odd", "base"),
+                50,
+                &json!({"string": "rolled-out"}),
+                vec![],
+            );
+            flag["rollout"]["target"] = json!([]);
+            let payload = vec![flag, string_flag("healthy", "on")];
+
+            for manager in both_sources(response(payload)).await {
+                for id in [&inside, &outside] {
+                    let manager = manager.clone().with_context(identified(id, "US"));
+
+                    assert_eq!(served(&manager, "odd").await, "fallback", "{id}");
+                    assert_eq!(keys(&manager).await, ["healthy"], "{id}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn usage_is_reported_for_a_served_flag_and_not_for_a_missing_one_with_no_default() {
+            let (inside, outside) = identifiers();
+            let (manager, api_client) = manager_with(vec![rollout_only(&json!([]), 50, vec![])]);
+
+            manager
+                .clone()
+                .with_context(identified(&outside, "US"))
+                .single("new-flag", Option::<FlagValue>::None)
+                .await
+                .expect_err("missing");
+            assert!(api_client.last_reported().is_none());
+
+            manager
+                .with_context(identified(&inside, "US"))
+                .single("new-flag", Option::<FlagValue>::None)
+                .await
+                .expect("served");
+            assert_eq!(
+                api_client.last_reported().expect("reported").key,
+                "new-flag"
+            );
+        }
+
+        fn manager_with(flags: Vec<Value>) -> (FlagManager, Arc<FakeApiClient>) {
+            super::unreadable_value::manager(response(flags))
+        }
+
+        #[test]
+        fn the_flag_is_written_back_without_a_target() {
+            let data: FlagData =
+                serde_json::from_value(rollout_only(&json!([]), 50, vec![])).expect("flag");
+            assert!(data.target.is_none());
+
+            let written = serde_json::to_value(&data).expect("written");
+            assert!(written.get("target").is_none(), "{written}");
+            assert_eq!(
+                serde_json::from_value::<FlagData>(written).expect("read back"),
+                data
+            );
         }
     }
 }

@@ -127,9 +127,10 @@ impl Flag {
         &self.inner.flag_type
     }
 
-    /// The target holding the flag's current value.
-    pub fn target(&self) -> &FlagTarget {
-        &self.inner.target
+    /// The target holding the flag's current value. `None` for a flag with no value of its
+    /// own, which is only served inside its rollout.
+    pub fn target(&self) -> Option<&FlagTarget> {
+        self.inner.target.as_ref()
     }
 
     /// The flag's targeting rules.
@@ -178,7 +179,10 @@ impl Flag {
 
     /// The flag's value with its type.
     pub fn value(&self) -> FlagValue {
-        let v: &PrimitiveValue = &self.inner.target.value.value;
+        let Some(target) = &self.inner.target else {
+            return FlagValue::String(String::new());
+        };
+        let v: &PrimitiveValue = &target.value.value;
         if let Some(boolean) = v.boolean {
             return FlagValue::Boolean(boolean);
         }
@@ -243,7 +247,7 @@ impl Flag {
                 flag_type,
                 key: key.clone(),
                 name: key,
-                target: FlagTarget {
+                target: Some(FlagTarget {
                     version: None,
                     expired_at: None,
                     published_at: None,
@@ -252,7 +256,7 @@ impl Flag {
                         version: None,
                         value: primitive,
                     },
-                },
+                }),
                 rules: Vec::new(),
                 rollout: None,
             },
@@ -270,7 +274,7 @@ mod tests {
             flag_type,
             key: "test-flag".to_owned(),
             name: "test-flag".to_owned(),
-            target: FlagTarget {
+            target: Some(FlagTarget {
                 version: None,
                 expired_at: None,
                 published_at: None,
@@ -279,7 +283,7 @@ mod tests {
                     version: None,
                     value,
                 },
-            },
+            }),
             rules: Vec::new(),
             rollout: None,
         })
