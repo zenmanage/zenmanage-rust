@@ -2,24 +2,21 @@ use serde::{Deserialize, Serialize};
 
 /// Primitive flag value as represented by the API.
 ///
-/// A key this SDK release doesn't know, such as `{"duration": "PT5S"}`, and a
+/// A key this SDK release doesn't know, such as `{"duration": "PT5S"}`, a
 /// payload of the wrong shape under a key it does, such as an object under
-/// `string`, is read as not set instead of failing the flag it is in. A flag
+/// `string`, and a value that isn't an object at all are read as not set
+/// instead of failing the flag they are in. A flag
 /// whose chosen value is not set for the flag's type can't be served, so it is
 /// treated as missing.
-#[derive(Clone, Debug, PartialEq, Serialize, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct PrimitiveValue {
     /// Set for a boolean value.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub boolean: Option<bool>,
     /// Set for a string value.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub string: Option<String>,
     /// Set for a number value.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub number: Option<f64>,
     /// Set for a JSON value.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub json: Option<serde_json::Value>,
 }
 
@@ -41,12 +38,45 @@ impl PrimitiveValue {
     }
 }
 
+impl Serialize for PrimitiveValue {
+    /// Writes only what is set. A value with nothing set, one this release couldn't read, is
+    /// written as `{"unreadable": true}` instead of `{}`, so that read back from the cache it
+    /// is still not served, where `{}` is a value with nothing in it and its rule is skipped.
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serde_json::Map::new();
+        if let Some(boolean) = self.boolean {
+            map.insert("boolean".to_owned(), boolean.into());
+        }
+        if let Some(string) = &self.string {
+            map.insert("string".to_owned(), string.clone().into());
+        }
+        if let Some(number) = self.number {
+            map.insert("number".to_owned(), serde_json::json!(number));
+        }
+        if let Some(json) = &self.json {
+            map.insert("json".to_owned(), json.clone());
+        }
+        if map.is_empty() {
+            map.insert("unreadable".to_owned(), true.into());
+        }
+
+        map.serialize(serializer)
+    }
+}
+
 impl<'de> Deserialize<'de> for PrimitiveValue {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        // A wrapper that isn't an object (`null`, say) holds nothing to read. It must not take
+        // the flag it is in down with it: other contexts are served that flag as before.
+        let serde_json::Value::Object(map) = serde_json::Value::deserialize(deserializer)? else {
+            return Ok(Self::default());
+        };
 
         // A payload that doesn't fit its key is not set, rather than an error.
         fn read<T: serde::de::DeserializeOwned>(
@@ -214,6 +244,35 @@ impl<'de> serde::Deserialize<'de> for RuleCondition {
     }
 }
 
+/// Whether a raw rule value holds nothing at all: it is absent, `null`, `[]` or `{}`.
+fn holds_nothing(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(items)) => items.is_empty(),
+        Some(serde_json::Value::Object(map)) => map.is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// Reads rules, leaving out one with nothing in its value. It has nothing to serve, so it
+/// never matches. That is not the same as a value this release can't read, which a context
+/// that matches the rule is served as a missing flag.
+fn deserialize_rules<'de, D>(deserializer: D) -> Result<Vec<Rule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    Vec::<serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|rule| {
+            let wrapper = rule.get("value");
+            !(holds_nothing(wrapper) || holds_nothing(wrapper.and_then(|value| value.get("value"))))
+        })
+        .map(|rule| Rule::deserialize(rule).map_err(D::Error::custom))
+        .collect()
+}
+
 /// Rule entry on a flag.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
@@ -242,7 +301,7 @@ pub struct RolloutData {
     /// The target served inside the rollout.
     pub target: FlagTarget,
     /// The rules applied inside the rollout.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_rules")]
     pub rules: Vec<Rule>,
     /// How many of every 100 identifiers are included. Read from 0 to 100: a
     /// number outside that range is held to it, and a fraction is cut off.
@@ -269,7 +328,7 @@ pub struct FlagData {
     /// The target served outside any rollout.
     pub target: FlagTarget,
     /// The rules applied outside any rollout.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_rules")]
     pub rules: Vec<Rule>,
     /// The active percentage rollout, if there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -448,9 +507,65 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_is_not_an_object_is_still_an_error() {
-        assert!(serde_json::from_str::<PrimitiveValue>("[]").is_err());
-        assert!(serde_json::from_str::<PrimitiveValue>("\"x\"").is_err());
+    fn a_value_survives_the_cache_as_it_was_read() {
+        let round_trip = |value: &PrimitiveValue| {
+            serde_json::from_str::<PrimitiveValue>(&serde_json::to_string(value).unwrap()).unwrap()
+        };
+
+        for payload in [
+            r#"{"boolean": false}"#,
+            r#"{"string": ""}"#,
+            r#"{"number": 0}"#,
+            r#"{"json": {"a": [1]}}"#,
+            r#"{"duration": "PT5S"}"#,
+            r#"{"string": {"a": 1}}"#,
+        ] {
+            let value: PrimitiveValue = serde_json::from_str(payload).unwrap();
+
+            assert_eq!(round_trip(&value), value, "{payload}");
+        }
+        // Not served either way, and not mistaken for nothing at all.
+        assert_eq!(
+            serde_json::to_value(PrimitiveValue::default()).unwrap(),
+            serde_json::json!({"unreadable": true})
+        );
+    }
+
+    #[test]
+    fn a_value_that_is_not_an_object_is_read_as_not_set() {
+        for payload in ["null", "[]", "\"x\"", "5"] {
+            let value: PrimitiveValue = serde_json::from_str(payload).unwrap();
+            assert_eq!(value, PrimitiveValue::default(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn a_rule_with_nothing_in_its_value_is_left_out() {
+        let rule = |value: &str| format!(r#"{{"position": 1, "value": {value}}}"#);
+        let readable = rule(r#"{"value": {"string": "x"}}"#);
+        let unreadable = rule(r#"{"value": {"duration": "PT5S"}}"#);
+        let nothing = [
+            rule("[]"),
+            rule("{}"),
+            rule("null"),
+            rule(r#"{"version": "v"}"#),
+            rule(r#"{"value": null}"#),
+            rule(r#"{"value": {}}"#),
+            r#"{"position": 1}"#.to_owned(),
+        ];
+
+        for payload in nothing {
+            let data: FlagData = serde_json::from_str(&format!(
+                r#"{{"version": "1", "type": "string", "key": "k", "name": "k",
+                    "target": {{"value": {{"value": {{"string": "base"}}}}}},
+                    "rules": [{payload}, {readable}, {unreadable}]}}"#
+            ))
+            .unwrap();
+
+            assert_eq!(data.rules.len(), 2, "{payload}");
+            assert_eq!(data.rules[0].value.value.string.as_deref(), Some("x"));
+            assert_eq!(data.rules[1].value.value, PrimitiveValue::default());
+        }
     }
 
     #[test]

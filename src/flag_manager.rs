@@ -1661,8 +1661,18 @@ mod tests {
                 json!({"string": {"a": 1}}),
                 json!({"string": true}),
                 json!({"string": null}),
-                json!({}),
             ]
+        }
+
+        /// What holds nothing to serve: a rule with it is skipped, and a flag with it is missing.
+        fn nothing_wrappers() -> Vec<Value> {
+            vec![json!({}), Value::Null]
+        }
+
+        fn unreadable_or_empty_wrappers() -> Vec<Value> {
+            let mut wrappers = unreadable_wrappers();
+            wrappers.extend(nothing_wrappers());
+            wrappers
         }
 
         fn target(wrapper: &Value) -> Value {
@@ -1787,7 +1797,7 @@ mod tests {
 
         #[tokio::test]
         async fn an_unreadable_base_value_is_missing() {
-            for wrapper in unreadable_wrappers() {
+            for wrapper in unreadable_or_empty_wrappers() {
                 let payload = vec![
                     flag_json("odd", "string", &wrapper),
                     string_flag("healthy", "on"),
@@ -1853,7 +1863,7 @@ mod tests {
 
         #[tokio::test]
         async fn an_unreadable_rollout_value_is_missing_inside_the_rollout_only() {
-            for wrapper in unreadable_wrappers() {
+            for wrapper in unreadable_or_empty_wrappers() {
                 let inside = with_rollout(string_flag("odd", "base"), 100, &wrapper, vec![]);
                 let outside = with_rollout(string_flag("odd", "base"), 0, &wrapper, vec![]);
 
@@ -1888,6 +1898,50 @@ mod tests {
 
                 assert_eq!(served(&us, "odd").await, "fallback");
                 assert_eq!(served(&ca, "odd").await, "rolled-out");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_rule_with_nothing_in_its_value_is_skipped_and_does_not_hide_the_flag() {
+            for wrapper in nothing_wrappers() {
+                let mut valueless = rule(1, "US", &json!({"string": "unused"}));
+                valueless["value"] = json!([]);
+                let odd = with_rules(
+                    string_flag("odd", "base"),
+                    vec![
+                        rule(1, "US", &wrapper),
+                        valueless,
+                        rule(2, "US", &json!({"string": "second"})),
+                        rule(3, "CA", &wrapper),
+                    ],
+                );
+
+                for manager in both_sources(response(vec![odd])).await {
+                    let us = manager.clone().with_context(user("US"));
+                    let ca = manager.clone().with_context(user("CA"));
+                    let de = manager.with_context(user("DE"));
+
+                    assert_eq!(served(&us, "odd").await, "second", "{wrapper}");
+                    assert_eq!(served(&ca, "odd").await, "base", "{wrapper}");
+                    assert_eq!(served(&de, "odd").await, "base", "{wrapper}");
+                    assert_eq!(keys(&de).await, ["odd"], "{wrapper}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_rollout_rule_with_nothing_in_its_value_is_skipped() {
+            let odd = with_rollout(
+                string_flag("odd", "base"),
+                100,
+                &json!({"string": "rolled-out"}),
+                vec![rule(1, "US", &Value::Null)],
+            );
+
+            for manager in both_sources(response(vec![odd])).await {
+                let us = manager.with_context(user("US"));
+
+                assert_eq!(served(&us, "odd").await, "rolled-out");
             }
         }
 
