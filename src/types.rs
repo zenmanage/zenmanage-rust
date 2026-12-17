@@ -273,6 +273,30 @@ where
         .collect()
 }
 
+/// Reads the base target of a flag. One with nothing in it (absent, `null`, `[]`, `{}`, no
+/// value, an empty value) is the state of a flag whose only published value is rolling out,
+/// so it is `None`. One that holds something this release can't read is kept: it is not
+/// served, but a rule or the rollout may still serve a readable value.
+fn deserialize_base_target<'de, D>(deserializer: D) -> Result<Option<FlagTarget>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let wrapper = raw.as_ref().and_then(|target| target.get("value"));
+    let nothing = holds_nothing(raw.as_ref())
+        || holds_nothing(wrapper)
+        || holds_nothing(wrapper.and_then(|value| value.get("value")));
+
+    match raw {
+        Some(target) if !nothing => FlagTarget::deserialize(target)
+            .map(Some)
+            .map_err(D::Error::custom),
+        _ => Ok(None),
+    }
+}
+
 /// Rule entry on a flag.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
@@ -325,8 +349,15 @@ pub struct FlagData {
     pub key: String,
     /// The display name.
     pub name: String,
-    /// The target served outside any rollout.
-    pub target: FlagTarget,
+    /// The target served outside any rollout. `None` for a flag with no value of its own,
+    /// whose only published value is in its rollout: a context outside the rollout is not
+    /// served it.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_base_target",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target: Option<FlagTarget>,
     /// The rules applied outside any rollout.
     #[serde(default, deserialize_with = "deserialize_rules")]
     pub rules: Vec<Rule>,
@@ -353,8 +384,8 @@ where
 }
 
 /// Parses flags one at a time so that a single flag this release can't read
-/// (for example one with no published value, which the API sends as `[]`) is
-/// skipped instead of failing the whole payload.
+/// is skipped instead of failing the whole payload. A flag with no published
+/// value, which the API sends as `[]`, is kept only when its rollout has one.
 fn deserialize_flags<'de, D>(deserializer: D) -> Result<Vec<FlagData>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -363,18 +394,28 @@ where
 
     Ok(raw
         .into_iter()
-        .filter_map(|value| match FlagData::deserialize(&value) {
-            Ok(flag) => Some(flag),
-            Err(error) => {
-                let key = value
-                    .get("key")
-                    .and_then(|key| key.as_str())
-                    .unwrap_or("<unknown>");
-                log::warn!(
-                    "zenmanage: flag \"{key}\" couldn't be read; skipping it and falling back \
-                     to the caller-provided default: {error}"
-                );
-                None
+        .filter_map(|value| {
+            let key = value
+                .get("key")
+                .and_then(|key| key.as_str())
+                .unwrap_or("<unknown>");
+
+            match FlagData::deserialize(&value) {
+                Ok(flag) if flag.target.is_none() && flag.rollout.is_none() => {
+                    log::warn!(
+                        "zenmanage: flag \"{key}\" has no value; skipping it and falling back \
+                         to the caller-provided default"
+                    );
+                    None
+                }
+                Ok(flag) => Some(flag),
+                Err(error) => {
+                    log::warn!(
+                        "zenmanage: flag \"{key}\" couldn't be read; skipping it and falling \
+                         back to the caller-provided default: {error}"
+                    );
+                    None
+                }
             }
         })
         .collect())
@@ -451,6 +492,52 @@ mod tests {
             .map(|flag| flag.key.as_str())
             .collect();
         assert_eq!(keys, ["ok"]);
+    }
+
+    #[test]
+    fn a_flag_with_no_value_of_its_own_is_kept_only_when_its_rollout_has_one() {
+        const ROLLOUT: &str = r#", "rollout": {"target": {"value": {"value": {"boolean": true}}},
+                                 "percentage": 50, "salt": "s", "status": "active"}"#;
+        const BAD_ROLLOUT: &str = r#", "rollout": {"target": [], "percentage": 50,
+                                     "salt": "s", "status": "active"}"#;
+        let flag = |key: &str, target: &str, rollout: &str| {
+            format!(
+                r#"{{"version": "1", "type": "boolean", "key": "{key}", "name": "n",
+                    "target": {target}, "rules": []{rollout}}}"#
+            )
+        };
+        let payload = format!(
+            r#"{{"version": "1", "flags": [{}, {}, {}, {}, {}, {}]}}"#,
+            flag("empty-list", "[]", ROLLOUT),
+            flag("empty-object", "{}", ROLLOUT),
+            flag("null", "null", ROLLOUT),
+            flag("empty-value", r#"{"value": []}"#, ROLLOUT),
+            flag("no-rollout", "[]", ""),
+            flag("bad-rollout", "[]", BAD_ROLLOUT),
+        );
+
+        let response: RulesResponse = serde_json::from_str(&payload).unwrap();
+
+        let keys: Vec<&str> = response
+            .flags
+            .iter()
+            .map(|flag| flag.key.as_str())
+            .collect();
+        assert_eq!(keys, ["empty-list", "empty-object", "null", "empty-value"]);
+        assert!(response.flags.iter().all(|flag| flag.target.is_none()));
+        assert!(response.flags.iter().all(|flag| flag.rollout.is_some()));
+    }
+
+    #[test]
+    fn a_base_value_this_release_cannot_read_is_kept_as_a_target() {
+        let flag: FlagData = serde_json::from_str(
+            r#"{"version": "1", "type": "string", "key": "k", "name": "k",
+                "target": {"value": {"value": {"duration": "PT5S"}}}, "rules": []}"#,
+        )
+        .unwrap();
+
+        let target = flag.target.expect("a target that holds something");
+        assert_eq!(target.value.value, PrimitiveValue::default());
     }
 
     #[test]
