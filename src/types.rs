@@ -1,7 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 /// Primitive flag value as represented by the API.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+///
+/// A key this SDK release doesn't know, such as `{"duration": "PT5S"}`, and a
+/// payload of the wrong shape under a key it does, such as an object under
+/// `string`, is read as not set instead of failing the flag it is in. A flag
+/// whose chosen value is not set for the flag's type can't be served, so it is
+/// treated as missing.
+#[derive(Clone, Debug, PartialEq, Serialize, Default)]
 pub struct PrimitiveValue {
     /// Set for a boolean value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -15,6 +21,48 @@ pub struct PrimitiveValue {
     /// Set for a JSON value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json: Option<serde_json::Value>,
+}
+
+impl PrimitiveValue {
+    /// Whether the value holds a value of the flag's type. The API keys a
+    /// value by that type, so a value under any other key, or one this release
+    /// can't read, can't be served.
+    pub(crate) fn is_readable_as(&self, flag_type: &FlagType) -> bool {
+        match flag_type {
+            FlagType::Boolean => self.boolean.is_some(),
+            FlagType::String => self.string.is_some(),
+            FlagType::Number => self.number.is_some(),
+            FlagType::Json => self
+                .json
+                .as_ref()
+                .is_some_and(|json| json.is_object() || json.is_array()),
+            FlagType::Unknown => false,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PrimitiveValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+
+        // A payload that doesn't fit its key is not set, rather than an error.
+        fn read<T: serde::de::DeserializeOwned>(
+            map: &serde_json::Map<String, serde_json::Value>,
+            key: &str,
+        ) -> Option<T> {
+            map.get(key).and_then(|value| T::deserialize(value).ok())
+        }
+
+        Ok(Self {
+            boolean: read(&map, "boolean"),
+            string: read(&map, "string"),
+            number: read(&map, "number"),
+            json: map.get("json").filter(|json| !json.is_null()).cloned(),
+        })
+    }
 }
 
 /// A value wrapper used in targets and rule values.
@@ -381,5 +429,44 @@ mod tests {
         assert_eq!(value.boolean, None);
         assert_eq!(value.string, None);
         assert_eq!(value.number, None);
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_its_key_is_read_as_not_set() {
+        let value: PrimitiveValue = serde_json::from_str(
+            r#"{"boolean": "maybe", "string": {"a": 1}, "number": [1], "json": null, "duration": "PT5S"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(value, PrimitiveValue::default());
+
+        let value: PrimitiveValue =
+            serde_json::from_str(r#"{"boolean": false, "string": "", "number": 0}"#).unwrap();
+        assert_eq!(value.boolean, Some(false));
+        assert_eq!(value.string.as_deref(), Some(""));
+        assert_eq!(value.number, Some(0.0));
+    }
+
+    #[test]
+    fn a_value_that_is_not_an_object_is_still_an_error() {
+        assert!(serde_json::from_str::<PrimitiveValue>("[]").is_err());
+        assert!(serde_json::from_str::<PrimitiveValue>("\"x\"").is_err());
+    }
+
+    #[test]
+    fn a_value_is_readable_only_as_the_type_it_holds() {
+        let value = |json: &str| serde_json::from_str::<PrimitiveValue>(json).unwrap();
+
+        assert!(value(r#"{"boolean": false}"#).is_readable_as(&FlagType::Boolean));
+        assert!(value(r#"{"string": ""}"#).is_readable_as(&FlagType::String));
+        assert!(value(r#"{"number": 0}"#).is_readable_as(&FlagType::Number));
+        assert!(value(r#"{"json": {}}"#).is_readable_as(&FlagType::Json));
+        assert!(value(r#"{"json": []}"#).is_readable_as(&FlagType::Json));
+
+        assert!(!value(r#"{"json": 5}"#).is_readable_as(&FlagType::Json));
+        assert!(!value(r#"{"string": "x"}"#).is_readable_as(&FlagType::Boolean));
+        assert!(!value(r#"{"duration": "PT5S"}"#).is_readable_as(&FlagType::String));
+        assert!(!value("{}").is_readable_as(&FlagType::String));
+        assert!(!value(r#"{"string": "x"}"#).is_readable_as(&FlagType::Unknown));
     }
 }

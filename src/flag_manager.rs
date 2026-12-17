@@ -136,12 +136,15 @@ impl FlagManager {
     ///
     /// Fails when the rules have never been loaded and can't be.
     pub async fn all(&self) -> Result<Vec<Flag>> {
-        self.rules()
-            .await?
-            .iter()
-            .cloned()
-            .map(|flag| self.evaluate_flag(flag))
-            .collect()
+        let mut flags = Vec::new();
+
+        for flag in self.rules().await?.iter().cloned() {
+            if let Some(evaluated) = self.evaluate_flag(flag)? {
+                flags.push(evaluated);
+            }
+        }
+
+        Ok(flags)
     }
 
     /// One flag, evaluated for the current context, and reports its usage.
@@ -171,9 +174,13 @@ impl FlagManager {
             .map(Into::into)
             .or_else(|| self.defaults.get(key).cloned());
 
-        if let Some(found) = rules.iter().find(|flag| flag.key() == key) {
+        // A flag this context is served no readable value for is missing, so it falls back
+        // to the default like one that isn't there.
+        if let Some(found) = rules.iter().find(|flag| flag.key() == key)
+            && let Some(evaluated) = self.evaluate_flag(found.clone())?
+        {
             self.report(key, effective_default.as_ref()).await;
-            return self.evaluate_flag(found.clone());
+            return Ok(evaluated);
         }
 
         let Some(default_value) = effective_default else {
@@ -392,7 +399,9 @@ impl FlagManager {
             .collect()
     }
 
-    fn evaluate_flag(&self, flag: Flag) -> Result<Flag> {
+    /// The flag as `self.context` is served it, or `None` when the value the rollout and the
+    /// rules chose is one this release can't read for the flag's type, so the flag is missing.
+    fn evaluate_flag(&self, flag: Flag) -> Result<Option<Flag>> {
         let (target, rules) = if let Some(rollout) = flag.rollout() {
             let in_bucket = is_in_bucket(
                 rollout.salt.as_str(),
@@ -409,23 +418,30 @@ impl FlagManager {
             (flag.target().clone(), flag.rules().to_vec())
         };
 
-        if rules.is_empty() {
-            return Ok(self.flag_with_target(flag, target));
-        }
-
-        if let Some(matched_rule) = self.rule_engine.evaluate(&rules, &self.context) {
-            let merged_target = FlagTarget {
+        let chosen = match self.rule_engine.evaluate(&rules, &self.context) {
+            Some(matched_rule) => FlagTarget {
                 version: target.version.clone(),
                 expired_at: target.expired_at.clone(),
                 published_at: target.published_at.clone(),
                 scheduled_at: target.scheduled_at.clone(),
                 value: matched_rule.value.clone(),
-            };
+            },
+            None => target,
+        };
 
-            return Ok(self.flag_with_target(flag, merged_target));
+        // Checked after the rollout and the rules have chosen it: a context that is served a
+        // value this release can't read gets the flag as missing, and every other context is
+        // served as before.
+        if !chosen.value.value.is_readable_as(flag.flag_type()) {
+            log::debug!(
+                "zenmanage: flag \"{}\" has a value this SDK release can't read for this \
+                 context; treating it as missing",
+                flag.key()
+            );
+            return Ok(None);
         }
 
-        Ok(self.flag_with_target(flag, target))
+        Ok(Some(self.flag_with_target(flag, chosen)))
     }
 
     fn flag_with_target(&self, flag: Flag, target: FlagTarget) -> Flag {
@@ -1623,5 +1639,368 @@ mod tests {
         );
 
         assert!(manager.refresh_rules().await.is_err());
+    }
+
+    /// A flag of a known type whose chosen value this release can't read is missing: `single()`
+    /// serves the default and `all()` leaves it out for a context that is served such a value, and
+    /// every other context is served as before.
+    mod unreadable_value {
+        use std::sync::{Once, OnceLock};
+
+        use serde_json::{Value, json};
+
+        use super::*;
+
+        /// What a string flag can't read: a wrapper it doesn't know, a value of another type, a
+        /// payload of the wrong shape under its own key, and nothing at all.
+        fn unreadable_wrappers() -> Vec<Value> {
+            vec![
+                json!({"duration": "PT5S"}),
+                json!({"boolean": true}),
+                json!({"number": 1}),
+                json!({"string": {"a": 1}}),
+                json!({"string": true}),
+                json!({"string": null}),
+                json!({}),
+            ]
+        }
+
+        fn target(wrapper: &Value) -> Value {
+            json!({"version": "tar_1", "value": {"version": "val_1", "value": wrapper}})
+        }
+
+        fn string_flag(key: &str, value: &str) -> Value {
+            flag_json(key, "string", &json!({"string": value}))
+        }
+
+        fn flag_json(key: &str, flag_type: &str, wrapper: &Value) -> Value {
+            json!({
+                "version": "fla_1",
+                "type": flag_type,
+                "key": key,
+                "name": key,
+                "target": target(wrapper),
+                "rules": [],
+            })
+        }
+
+        fn rule(position: i32, country: &str, wrapper: &Value) -> Value {
+            json!({
+                "version": format!("rul_{position}"),
+                "position": position,
+                "criteria": {
+                    "selector": "attribute",
+                    "selector_subtype": "country",
+                    "comparer": "equal",
+                    "values": [country],
+                },
+                "value": {"version": "val_2", "value": wrapper},
+            })
+        }
+
+        fn with_rules(mut flag: Value, rules: Vec<Value>) -> Value {
+            flag["rules"] = Value::Array(rules);
+            flag
+        }
+
+        fn with_rollout(
+            mut flag: Value,
+            percentage: u32,
+            wrapper: &Value,
+            rules: Vec<Value>,
+        ) -> Value {
+            flag["rollout"] = json!({
+                "target": target(wrapper),
+                "rules": rules,
+                "percentage": percentage,
+                "salt": "salt",
+                "status": "active",
+            });
+            flag
+        }
+
+        fn response(flags: Vec<Value>) -> RulesResponse {
+            serde_json::from_value(json!({"version": "1", "flags": flags})).expect("payload")
+        }
+
+        fn user(country: &str) -> Context {
+            Context::single("user", "user-1", None::<String>)
+                .add_attribute(Attribute::new("country", vec![country]))
+        }
+
+        fn manager(response: RulesResponse) -> (FlagManager, Arc<FakeApiClient>) {
+            let api_client = Arc::new(FakeApiClient::new(response));
+            let manager = FlagManager::new(
+                api_client.clone(),
+                Arc::new(MemoryCache::new()),
+                RuleEngine,
+                HOUR,
+            );
+            (manager, api_client)
+        }
+
+        /// The manager as it is when the file went through the cache first: the rules are read
+        /// back from what the first manager saved, and the API is never asked.
+        async fn through_the_cache(response: RulesResponse) -> FlagManager {
+            let cache: SharedCache = Arc::new(MemoryCache::new());
+            let first = FlagManager::new(
+                Arc::new(FakeApiClient::new(response)),
+                cache.clone(),
+                RuleEngine,
+                HOUR,
+            );
+            first.all().await.expect("first load");
+
+            FlagManager::new(
+                Arc::new(FailingApiClient::default()),
+                cache,
+                RuleEngine,
+                HOUR,
+            )
+        }
+
+        async fn keys(manager: &FlagManager) -> Vec<String> {
+            manager
+                .all()
+                .await
+                .expect("all flags")
+                .iter()
+                .map(|flag| flag.key().to_owned())
+                .collect()
+        }
+
+        async fn served(manager: &FlagManager, key: &str) -> String {
+            manager
+                .single(key, Some("fallback"))
+                .await
+                .expect("flag")
+                .as_string()
+        }
+
+        /// Both ways the rules can arrive: from the API, and read back from the cache.
+        async fn both_sources(response: RulesResponse) -> Vec<FlagManager> {
+            vec![
+                manager(response.clone()).0,
+                through_the_cache(response).await,
+            ]
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_base_value_is_missing() {
+            for wrapper in unreadable_wrappers() {
+                let payload = vec![
+                    flag_json("odd", "string", &wrapper),
+                    string_flag("healthy", "on"),
+                ];
+
+                for manager in both_sources(response(payload)).await {
+                    let manager = manager.with_context(user("US"));
+
+                    assert_eq!(served(&manager, "odd").await, "fallback", "{wrapper}");
+                    assert_eq!(served(&manager, "healthy").await, "on", "{wrapper}");
+                    assert_eq!(keys(&manager).await, ["healthy"], "{wrapper}");
+                    assert!(
+                        manager
+                            .single("odd", Option::<FlagValue>::None)
+                            .await
+                            .is_err(),
+                        "{wrapper}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_missing_flag_reports_usage_with_the_default() {
+            let (manager, api_client) = manager(response(vec![flag_json(
+                "odd",
+                "string",
+                &json!({"duration": "PT5S"}),
+            )]));
+
+            assert_eq!(served(&manager, "odd").await, "fallback");
+
+            let reported = api_client.last_reported().expect("usage is reported");
+            assert_eq!(reported.key, "odd");
+            assert_eq!(reported.default_value, Some(FlagValue::from("fallback")));
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_value_of_a_matching_rule_is_missing_without_falling_through() {
+            for wrapper in unreadable_wrappers() {
+                let odd = with_rules(
+                    string_flag("odd", "base"),
+                    vec![
+                        rule(1, "US", &wrapper),
+                        rule(2, "US", &json!({"string": "second"})),
+                    ],
+                );
+
+                for manager in both_sources(response(vec![odd])).await {
+                    let us = manager.clone().with_context(user("US"));
+                    let ca = manager.with_context(user("CA"));
+
+                    // The context that matches the rule is served neither the rule after it nor
+                    // the base value.
+                    assert_eq!(served(&us, "odd").await, "fallback", "{wrapper}");
+                    assert!(keys(&us).await.is_empty(), "{wrapper}");
+                    // Every other context is served as before.
+                    assert_eq!(served(&ca, "odd").await, "base", "{wrapper}");
+                    assert_eq!(keys(&ca).await, ["odd"], "{wrapper}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_rollout_value_is_missing_inside_the_rollout_only() {
+            for wrapper in unreadable_wrappers() {
+                let inside = with_rollout(string_flag("odd", "base"), 100, &wrapper, vec![]);
+                let outside = with_rollout(string_flag("odd", "base"), 0, &wrapper, vec![]);
+
+                for manager in both_sources(response(vec![inside])).await {
+                    let manager = manager.with_context(user("US"));
+
+                    assert_eq!(served(&manager, "odd").await, "fallback", "{wrapper}");
+                    assert!(keys(&manager).await.is_empty(), "{wrapper}");
+                }
+                for manager in both_sources(response(vec![outside])).await {
+                    let manager = manager.with_context(user("US"));
+
+                    assert_eq!(served(&manager, "odd").await, "base", "{wrapper}");
+                    assert_eq!(keys(&manager).await, ["odd"], "{wrapper}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_value_of_a_rollout_rule_is_missing_for_the_context_that_matches_it()
+        {
+            let odd = with_rollout(
+                string_flag("odd", "base"),
+                100,
+                &json!({"string": "rolled-out"}),
+                vec![rule(1, "US", &json!({"duration": "PT5S"}))],
+            );
+
+            for manager in both_sources(response(vec![odd])).await {
+                let us = manager.clone().with_context(user("US"));
+                let ca = manager.with_context(user("CA"));
+
+                assert_eq!(served(&us, "odd").await, "fallback");
+                assert_eq!(served(&ca, "odd").await, "rolled-out");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_readable_rule_is_served_over_an_unreadable_base_value() {
+            let odd = with_rules(
+                flag_json("odd", "string", &json!({"duration": "PT5S"})),
+                vec![rule(1, "US", &json!({"string": "ruled"}))],
+            );
+
+            for manager in both_sources(response(vec![odd])).await {
+                let us = manager.clone().with_context(user("US"));
+                let ca = manager.with_context(user("CA"));
+
+                assert_eq!(served(&us, "odd").await, "ruled");
+                assert_eq!(served(&ca, "odd").await, "fallback");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_readable_rollout_is_served_over_an_unreadable_base_value() {
+            let odd = with_rollout(
+                flag_json("odd", "string", &json!({"duration": "PT5S"})),
+                100,
+                &json!({"string": "rolled-out"}),
+                vec![],
+            );
+
+            for manager in both_sources(response(vec![odd])).await {
+                let identified = manager.clone().with_context(user("US"));
+
+                assert_eq!(served(&identified, "odd").await, "rolled-out");
+                // Without an identifier a context is never inside the rollout.
+                assert_eq!(served(&manager, "odd").await, "fallback");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_value_is_checked_against_the_type_of_the_flag() {
+            let flags = vec![
+                flag_json("a", "boolean", &json!({"string": "yes"})),
+                flag_json("b", "number", &json!({"string": "1"})),
+                flag_json("c", "json", &json!({"string": "x"})),
+                flag_json("d", "json", &json!({"json": 5})),
+                flag_json("e", "number", &json!({"number": "5"})),
+                string_flag("healthy", "on"),
+            ];
+
+            for manager in both_sources(response(flags)).await {
+                assert_eq!(keys(&manager).await, ["healthy"]);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_falsy_value_of_the_right_type_is_still_served() {
+            let flags = vec![
+                flag_json("a", "boolean", &json!({"boolean": false})),
+                flag_json("b", "number", &json!({"number": 0})),
+                flag_json("c", "string", &json!({"string": ""})),
+                flag_json("d", "json", &json!({"json": {}})),
+                flag_json("e", "json", &json!({"json": []})),
+            ];
+
+            for manager in both_sources(response(flags)).await {
+                assert_eq!(keys(&manager).await, ["a", "b", "c", "d", "e"]);
+            }
+        }
+
+        struct CaptureLogger;
+
+        static LOGGED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+        impl log::Log for CaptureLogger {
+            fn enabled(&self, _metadata: &log::Metadata) -> bool {
+                true
+            }
+
+            fn log(&self, record: &log::Record) {
+                LOGGED
+                    .get_or_init(Mutex::default)
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}: {}", record.level(), record.args()));
+            }
+
+            fn flush(&self) {}
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_value_is_logged_at_debug_level_with_the_flag_key() {
+            static INSTALL: Once = Once::new();
+            INSTALL.call_once(|| {
+                log::set_logger(&CaptureLogger).expect("no other test installs a logger");
+                log::set_max_level(log::LevelFilter::Debug);
+            });
+            let (manager, _) = manager(response(vec![flag_json(
+                "logged-odd-flag",
+                "string",
+                &json!({"duration": "PT5S"}),
+            )]));
+
+            served(&manager, "logged-odd-flag").await;
+
+            let lines: Vec<String> = LOGGED
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.contains("logged-odd-flag"))
+                .cloned()
+                .collect();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("DEBUG"), "{lines:?}");
+        }
     }
 }
