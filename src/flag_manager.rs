@@ -2250,6 +2250,28 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_readable_base_with_a_rollout_that_has_no_value_is_still_dropped() {
+            let (inside, outside) = identifiers();
+            let mut flag = with_rollout(
+                string_flag("odd", "base"),
+                50,
+                &json!({"string": "rolled-out"}),
+                vec![],
+            );
+            flag["rollout"]["target"] = json!([]);
+            let payload = vec![flag, string_flag("healthy", "on")];
+
+            for manager in both_sources(response(payload)).await {
+                for id in [&inside, &outside] {
+                    let manager = manager.clone().with_context(identified(id, "US"));
+
+                    assert_eq!(served(&manager, "odd").await, "fallback", "{id}");
+                    assert_eq!(keys(&manager).await, ["healthy"], "{id}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn usage_is_reported_for_a_served_flag_and_not_for_a_missing_one_with_no_default() {
             let (inside, outside) = identifiers();
             let (manager, api_client) = manager_with(vec![rollout_only(&json!([]), 50, vec![])]);
