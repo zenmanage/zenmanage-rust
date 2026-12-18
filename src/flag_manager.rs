@@ -18,10 +18,13 @@ use crate::{
     flag::{Flag, FlagValue},
     rollout::is_in_bucket,
     rule_engine::RuleEngine,
-    types::{FlagData, FlagTarget, FlagType, Rule, RulesResponse},
+    types::{FlagData, FlagTarget, FlagType, IdentifierHash, Rule, RulesResponse},
 };
 
-const CACHE_KEY: &str = "zenmanage_rules";
+/// Where the rules are cached. A release that matches hashed identifiers keeps them under its
+/// own key (the old one was `zenmanage_rules`), so a release that doesn't know the marker never
+/// reads rules that list digests, and compares them with raw identifiers.
+const CACHE_KEY: &str = "zenmanage_rules_v2";
 /// Added to the cached payload so that its age survives the cache.
 const FETCHED_AT: &str = "fetched_at_ms";
 
@@ -52,24 +55,57 @@ fn unix_millis() -> u64 {
         .unwrap_or_default()
 }
 
+/// The rules of one payload: its flags, and how the identifiers in their rules are listed.
+/// They are loaded, cached and replaced together, so a marker is never used with the flags of
+/// another payload, and a payload without one clears the one before it.
+#[derive(Clone, Default)]
+struct RuleSet {
+    flags: Arc<[Flag]>,
+    /// Set when the identifiers of the rules are digests.
+    identifier_hash: Option<Arc<IdentifierHash>>,
+}
+
+impl RuleSet {
+    fn new(response: RulesResponse) -> Self {
+        if let Some(marker) = &response.identifier_hash
+            && marker.usable().is_none()
+        {
+            log::warn!(
+                "zenmanage: the rules hash identifiers in a way this SDK version can't match                  (algorithm {:?}, salt {}); no context or segment rule will match",
+                marker.algorithm.as_deref().unwrap_or("none"),
+                if marker.salt.as_deref().is_some_and(|salt| !salt.is_empty()) {
+                    "present"
+                } else {
+                    "missing or empty"
+                },
+            );
+        }
+
+        Self {
+            flags: FlagManager::known_flags(response.flags),
+            identifier_hash: response.identifier_hash.map(Arc::new),
+        }
+    }
+}
+
 /// Rules read from the cache.
 struct Cached {
-    flags: Arc<[Flag]>,
+    rules: RuleSet,
     /// How much of the TTL is left, counted from when the rules were fetched.
     remaining: Duration,
 }
 
 #[derive(Clone)]
 struct Loaded {
-    flags: Arc<[Flag]>,
+    rules: RuleSet,
     /// `None` when the TTL is too large to ever pass.
     expires_at: Option<Instant>,
 }
 
 impl Loaded {
-    fn new(flags: Arc<[Flag]>, ttl: Duration) -> Self {
+    fn new(rules: RuleSet, ttl: Duration) -> Self {
         Self {
-            flags,
+            rules,
             expires_at: Instant::now().checked_add(ttl),
         }
     }
@@ -138,8 +174,10 @@ impl FlagManager {
     pub async fn all(&self) -> Result<Vec<Flag>> {
         let mut flags = Vec::new();
 
-        for flag in self.rules().await?.iter().cloned() {
-            if let Some(evaluated) = self.evaluate_flag(flag)? {
+        let rules = self.rules().await?;
+
+        for flag in rules.flags.iter().cloned() {
+            if let Some(evaluated) = self.evaluate_flag(flag, rules.identifier_hash.as_deref())? {
                 flags.push(evaluated);
             }
         }
@@ -167,7 +205,7 @@ impl FlagManager {
             log::warn!(
                 "zenmanage: failed to load rules, falling back to configured defaults: {error}"
             );
-            Arc::default()
+            RuleSet::default()
         });
 
         let effective_default = default_value
@@ -176,8 +214,9 @@ impl FlagManager {
 
         // A flag this context is served no readable value for is missing, so it falls back
         // to the default like one that isn't there.
-        if let Some(found) = rules.iter().find(|flag| flag.key() == key)
-            && let Some(evaluated) = self.evaluate_flag(found.clone())?
+        if let Some(found) = rules.flags.iter().find(|flag| flag.key() == key)
+            && let Some(evaluated) =
+                self.evaluate_flag(found.clone(), rules.identifier_hash.as_deref())?
         {
             self.report(key, effective_default.as_ref()).await;
             return Ok(evaluated);
@@ -234,28 +273,28 @@ impl FlagManager {
     }
 
     /// The current rules, loading or reloading them if needed.
-    async fn rules(&self) -> Result<Arc<[Flag]>> {
+    async fn rules(&self) -> Result<RuleSet> {
         let attempts = self.state.attempts.load(Ordering::Acquire);
         let current = self.state.loaded.read().await.clone();
 
         let stale = match current {
-            Some(loaded) if !loaded.is_expired() => return Ok(loaded.flags),
-            other => other.map(|loaded| loaded.flags),
+            Some(loaded) if !loaded.is_expired() => return Ok(loaded.rules),
+            other => other.map(|loaded| loaded.rules),
         };
 
         let _loading = match &stale {
             // Someone else is reloading: serve what's here rather than wait.
-            Some(flags) => match self.state.loading.try_lock() {
+            Some(rules) => match self.state.loading.try_lock() {
                 Ok(guard) => guard,
-                Err(_) => return Ok(flags.clone()),
+                Err(_) => return Ok(rules.clone()),
             },
             None => self.state.loading.lock().await,
         };
 
         match self.state.loaded.read().await.as_ref() {
-            Some(loaded) if !loaded.is_expired() => return Ok(loaded.flags.clone()),
+            Some(loaded) if !loaded.is_expired() => return Ok(loaded.rules.clone()),
             // Loaded while this caller waited, and already expired (a zero TTL).
-            Some(loaded) if stale.is_none() => return Ok(loaded.flags.clone()),
+            Some(loaded) if stale.is_none() => return Ok(loaded.rules.clone()),
             // The load this caller waited for failed; don't repeat it straight away.
             None if self.state.attempts.load(Ordering::Acquire) != attempts => {
                 return Err(ZenmanageError::FetchRules {
@@ -270,13 +309,13 @@ impl FlagManager {
         self.state.attempts.fetch_add(1, Ordering::Release);
 
         match (result, stale) {
-            (Err(error), Some(flags)) => {
+            (Err(error), Some(rules)) => {
                 log::warn!(
                     "zenmanage: failed to reload rules, keeping the ones already loaded: {error}"
                 );
-                self.store(flags.clone(), self.cache_ttl.min(RELOAD_RETRY))
+                self.store(rules.clone(), self.cache_ttl.min(RELOAD_RETRY))
                     .await;
-                Ok(flags)
+                Ok(rules)
             }
             (result, _) => result,
         }
@@ -284,22 +323,22 @@ impl FlagManager {
 
     /// Rules from the cache while they're within the TTL, otherwise from the
     /// API. If the API fails, whatever the cache still holds is used.
-    async fn load_rules(&self) -> Result<Arc<[Flag]>> {
+    async fn load_rules(&self) -> Result<RuleSet> {
         let cached = self.read_cache().await;
 
         if let Some(cached) = &cached
             && !cached.remaining.is_zero()
         {
-            self.store(cached.flags.clone(), cached.remaining).await;
-            return Ok(cached.flags.clone());
+            self.store(cached.rules.clone(), cached.remaining).await;
+            return Ok(cached.rules.clone());
         }
 
         match (self.fetch_rules().await, cached) {
             (Err(error), Some(cached)) => {
                 log::warn!("zenmanage: failed to fetch rules, using expired cached ones: {error}");
-                self.store(cached.flags.clone(), self.cache_ttl.min(RELOAD_RETRY))
+                self.store(cached.rules.clone(), self.cache_ttl.min(RELOAD_RETRY))
                     .await;
-                Ok(cached.flags)
+                Ok(cached.rules)
             }
             (result, _) => result,
         }
@@ -324,7 +363,7 @@ impl FlagManager {
                 // An entry without a fetch time counts as new.
                 let age = fetched_at.map_or(0, |at| unix_millis().saturating_sub(at));
                 Some(Cached {
-                    flags: Self::known_flags(response.flags),
+                    rules: RuleSet::new(response),
                     remaining: self.cache_ttl.saturating_sub(Duration::from_millis(age)),
                 })
             }
@@ -335,7 +374,7 @@ impl FlagManager {
         }
     }
 
-    async fn fetch_rules(&self) -> Result<Arc<[Flag]>> {
+    async fn fetch_rules(&self) -> Result<RuleSet> {
         let response = self.api_client.get_rules().await?;
 
         let mut payload = serde_json::to_value(&response)?;
@@ -355,14 +394,14 @@ impl FlagManager {
             log::warn!("zenmanage: failed to write the rules cache: {error}");
         }
 
-        let flags = Self::known_flags(response.flags);
-        self.store(flags.clone(), self.cache_ttl).await;
+        let rules = RuleSet::new(response);
+        self.store(rules.clone(), self.cache_ttl).await;
 
-        Ok(flags)
+        Ok(rules)
     }
 
-    async fn store(&self, flags: Arc<[Flag]>, ttl: Duration) {
-        *self.state.loaded.write().await = Some(Loaded::new(flags, ttl));
+    async fn store(&self, rules: RuleSet, ttl: Duration) {
+        *self.state.loaded.write().await = Some(Loaded::new(rules, ttl));
     }
 
     /// Converts flag payloads into evaluable `Flag`s with their rules in
@@ -403,7 +442,11 @@ impl FlagManager {
     /// context, so the flag is missing: it has no value of its own and the context is outside
     /// its rollout, or the value the rollout and the rules chose is one this release can't read
     /// for the flag's type.
-    fn evaluate_flag(&self, flag: Flag) -> Result<Option<Flag>> {
+    fn evaluate_flag(
+        &self,
+        flag: Flag,
+        identifier_hash: Option<&IdentifierHash>,
+    ) -> Result<Option<Flag>> {
         let (target, rules) = if let Some(rollout) = flag.rollout() {
             let in_bucket = is_in_bucket(
                 rollout.salt.as_str(),
@@ -426,7 +469,10 @@ impl FlagManager {
             return Ok(None);
         };
 
-        let chosen = match self.rule_engine.evaluate(&rules, &self.context) {
+        let chosen = match self
+            .rule_engine
+            .evaluate_with(&rules, &self.context, identifier_hash)
+        {
             Some(matched_rule) => FlagTarget {
                 version: target.version.clone(),
                 expired_at: target.expired_at.clone(),
@@ -590,6 +636,7 @@ mod tests {
     async fn gets_single_flag() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![flag("new-dashboard", true)],
         }));
 
@@ -611,6 +658,7 @@ mod tests {
     async fn falls_back_to_default() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![],
         }));
 
@@ -632,6 +680,7 @@ mod tests {
     async fn reports_usage_with_inline_default_value_when_flag_missing() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![],
         }));
 
@@ -656,6 +705,7 @@ mod tests {
     async fn reports_usage_with_defaults_collection_value_when_flag_missing() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![],
         }));
 
@@ -687,6 +737,7 @@ mod tests {
     async fn reports_usage_without_default_value_when_flag_found_and_no_default_given() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![flag("new-dashboard", true)],
         }));
 
@@ -711,6 +762,7 @@ mod tests {
     async fn reports_usage_with_inline_default_value_when_flag_found() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![flag("new-dashboard", true)],
         }));
 
@@ -735,6 +787,7 @@ mod tests {
     async fn reports_usage_with_defaults_collection_value_when_flag_found() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![flag("new-dashboard", true)],
         }));
 
@@ -762,6 +815,7 @@ mod tests {
     async fn inline_default_takes_priority_over_defaults_collection_when_flag_found() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![flag("new-dashboard", true)],
         }));
 
@@ -950,6 +1004,7 @@ mod tests {
     async fn json_default_is_reported_and_returned_when_flag_missing() {
         let api_client = Arc::new(FakeApiClient::new(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![],
         }));
 
@@ -1083,6 +1138,7 @@ mod tests {
             match self.script[position.min(self.script.len() - 1)] {
                 Some(enabled) => Ok(RulesResponse {
                     version: "1".to_owned(),
+                    identifier_hash: None,
                     flags: vec![flag("new-dashboard", enabled)],
                 }),
                 None => Err(ZenmanageError::FetchRules {
@@ -1278,6 +1334,7 @@ mod tests {
     async fn cache_aged(age: Duration) -> SharedCache {
         let mut payload = serde_json::to_value(RulesResponse {
             version: "1".to_owned(),
+            identifier_hash: None,
             flags: vec![flag("new-dashboard", false)],
         })
         .expect("payload");
@@ -2415,6 +2472,471 @@ mod tests {
                 serde_json::from_value::<FlagData>(written).expect("read back"),
                 data
             );
+        }
+    }
+
+    /// Rules that list identifiers as digests (`identifier_hash`).
+    mod hashed {
+        use std::collections::VecDeque;
+
+        use serde_json::{Value, json};
+
+        use super::*;
+        use crate::{identifier_hash::digest, rollout::crc32b};
+
+        const SALT: &str = "0123456789abcdef0123456789abcdef";
+        const ALICE: &str = "alice@example.com";
+        const ALICE_DIGEST: &str =
+            "b1e9eb041fcabf4b96691134e65f11b0d6b22a2783af6f57bb588e921671fe2a";
+
+        fn digest_of(identifier: &str) -> String {
+            digest(SALT, identifier)
+        }
+
+        fn string_flag(key: &str, rules: Vec<Value>) -> Value {
+            json!({
+                "version": "1",
+                "type": "string",
+                "key": key,
+                "name": key,
+                "target": { "value": { "value": { "string": "base" } } },
+                "rules": rules
+            })
+        }
+
+        fn rule(position: u32, served: &str, criteria: Value) -> Value {
+            json!({
+                "position": position,
+                "value": { "value": { "string": served } },
+                "criteria": criteria
+            })
+        }
+
+        fn context_criteria(comparer: &str, members: &[&str]) -> Value {
+            let values: Vec<Value> = members
+                .iter()
+                .map(|member| json!({ "identifier": member, "type": "user" }))
+                .collect();
+
+            json!({
+                "selector": "context",
+                "selector_subtype": null,
+                "comparer": comparer,
+                "values": values
+            })
+        }
+
+        fn segment_criteria(comparer: &str, members: &[&str]) -> Value {
+            json!({
+                "selector": "segment",
+                "selector_subtype": null,
+                "comparer": comparer,
+                "values": members
+                    .iter()
+                    .map(|member| json!({ "identifier": member, "type": null }))
+                    .collect::<Vec<_>>()
+            })
+        }
+
+        fn attribute_criteria(attribute: &str, value: &str) -> Value {
+            json!({
+                "selector": "attribute",
+                "selector_subtype": attribute,
+                "comparer": "equal",
+                "values": [value]
+            })
+        }
+
+        /// Flags whose rules list `members` as given, with the `marker` of the payload.
+        fn payload(marker: Option<Value>, members: &[&str]) -> RulesResponse {
+            let mut payload = json!({
+                "version": "2026-02-24",
+                "flags": [
+                    string_flag("context-rule", vec![rule(1, "listed", context_criteria("in", members))]),
+                    string_flag("segment-rule", vec![rule(1, "member", segment_criteria("in", members))]),
+                    string_flag("negated-context", vec![rule(1, "unlisted", context_criteria("notin", members))]),
+                    string_flag("negated-segment", vec![rule(1, "outside", segment_criteria("notin", members))]),
+                    string_flag("attribute-rule", vec![rule(1, "us", attribute_criteria("country", "US"))])
+                ]
+            });
+            if let Some(marker) = marker {
+                payload["identifier_hash"] = marker;
+            }
+
+            serde_json::from_value(payload).expect("payload")
+        }
+
+        fn marker() -> Value {
+            json!({ "algorithm": "sha256", "salt": SALT })
+        }
+
+        fn hashed_payload() -> RulesResponse {
+            payload(Some(marker()), &[ALICE_DIGEST])
+        }
+
+        fn manager_for(response: RulesResponse) -> FlagManager {
+            FlagManager::new(
+                Arc::new(FakeApiClient::new(response)),
+                Arc::new(MemoryCache::new()),
+                RuleEngine,
+                HOUR,
+            )
+        }
+
+        fn user(identifier: &str) -> Context {
+            Context::single("user", identifier, None::<String>)
+        }
+
+        /// Every flag of the payload as a manager serves it to `context`, by key.
+        async fn served(manager: &FlagManager, context: Context) -> Vec<(String, String)> {
+            manager
+                .clone()
+                .with_context(context)
+                .all()
+                .await
+                .expect("all flags")
+                .into_iter()
+                .map(|flag| (flag.key().to_owned(), flag.as_string()))
+                .collect()
+        }
+
+        fn serves(served: &[(String, String)], key: &str) -> String {
+            served
+                .iter()
+                .find(|(flag, _)| flag == key)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| panic!("{key} is not served"))
+        }
+
+        #[tokio::test]
+        async fn a_context_matches_a_rule_that_lists_its_digest() {
+            let manager = manager_for(hashed_payload());
+
+            let listed = served(&manager, user(ALICE)).await;
+            assert_eq!(serves(&listed, "context-rule"), "listed");
+            assert_eq!(serves(&listed, "segment-rule"), "member");
+            assert_eq!(serves(&listed, "negated-context"), "base");
+            assert_eq!(serves(&listed, "negated-segment"), "base");
+
+            let other = served(&manager, user("bob@example.com")).await;
+            assert_eq!(serves(&other, "context-rule"), "base");
+            assert_eq!(serves(&other, "segment-rule"), "base");
+            assert_eq!(serves(&other, "negated-context"), "unlisted");
+            assert_eq!(serves(&other, "negated-segment"), "outside");
+        }
+
+        #[tokio::test]
+        async fn the_identifier_is_hashed_as_given() {
+            let manager = manager_for(hashed_payload());
+
+            for identifier in [
+                "Alice@example.com",
+                " alice@example.com",
+                "alice@example.com ",
+            ] {
+                let served = served(&manager, user(identifier)).await;
+                assert_eq!(serves(&served, "context-rule"), "base", "{identifier:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_type_of_a_listed_identifier_still_applies() {
+            let manager = manager_for(hashed_payload());
+            let organization = Context::single("organization", ALICE, None::<String>);
+
+            let served = served(&manager, organization).await;
+            assert_eq!(serves(&served, "context-rule"), "base");
+        }
+
+        #[tokio::test]
+        async fn a_listed_raw_identifier_does_not_match_when_the_marker_is_there() {
+            // What an SDK that doesn't know the marker would get right, and this one must not.
+            let manager = manager_for(payload(Some(marker()), &[ALICE]));
+
+            let served = served(&manager, user(ALICE)).await;
+            assert_eq!(serves(&served, "context-rule"), "base");
+            assert_eq!(serves(&served, "negated-context"), "unlisted");
+        }
+
+        #[tokio::test]
+        async fn a_payload_without_the_marker_compares_raw_identifiers() {
+            let manager = manager_for(payload(None, &[ALICE]));
+
+            let listed = served(&manager, user(ALICE)).await;
+            assert_eq!(serves(&listed, "context-rule"), "listed");
+            assert_eq!(serves(&listed, "segment-rule"), "member");
+
+            // A digest in a payload that says nothing about hashing is just an identifier.
+            let digest = served(&manager, user(&digest_of(ALICE))).await;
+            assert_eq!(serves(&digest, "context-rule"), "base");
+        }
+
+        #[tokio::test]
+        async fn no_identifier_matches_no_rule_on_a_context_or_segment() {
+            let manager = manager_for(hashed_payload());
+            let without = Context::new("user");
+            let empty = Context {
+                identifier: Some(String::new()),
+                ..Context::new("user")
+            };
+
+            for context in [without, empty, Context::default()] {
+                let served = served(&manager, context).await;
+                assert_eq!(serves(&served, "context-rule"), "base");
+                assert_eq!(serves(&served, "segment-rule"), "base");
+                // Not even a negated one.
+                assert_eq!(serves(&served, "negated-context"), "base");
+                assert_eq!(serves(&served, "negated-segment"), "base");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_marker_this_release_cannot_use_stops_every_context_and_segment_rule() {
+            for marker in [
+                json!({ "algorithm": "sha512", "salt": SALT }),
+                json!({ "algorithm": "SHA256", "salt": SALT }),
+                json!({ "salt": SALT }),
+                json!({ "algorithm": "sha256" }),
+                json!({ "algorithm": "sha256", "salt": 12345 }),
+                json!({ "algorithm": "sha256", "salt": "" }),
+                json!({ "algorithm": "sha256", "salt": null }),
+                json!({ "algorithm": ["sha256"], "salt": SALT }),
+                json!({}),
+                json!("sha256"),
+                json!(true),
+                json!([]),
+            ] {
+                let manager = manager_for(payload(Some(marker.clone()), &[ALICE_DIGEST, ALICE]));
+                let context = user(ALICE).add_attribute(Attribute::new("country", vec!["US"]));
+
+                let served = served(&manager, context).await;
+                assert_eq!(serves(&served, "context-rule"), "base", "{marker}");
+                assert_eq!(serves(&served, "segment-rule"), "base", "{marker}");
+                // Negated rules don't match either: guessing would hand out wrong values.
+                assert_eq!(serves(&served, "negated-context"), "base", "{marker}");
+                assert_eq!(serves(&served, "negated-segment"), "base", "{marker}");
+                // Attribute rules and the flag's own value are not affected.
+                assert_eq!(serves(&served, "attribute-rule"), "us", "{marker}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_null_marker_is_no_marker() {
+            let manager = manager_for(payload(Some(Value::Null), &[ALICE]));
+
+            let served = served(&manager, user(ALICE)).await;
+            assert_eq!(serves(&served, "context-rule"), "listed");
+        }
+
+        #[tokio::test]
+        async fn attribute_rules_are_not_hashed() {
+            let manager = manager_for(hashed_payload());
+            let context = user("someone").add_attribute(Attribute::new("country", vec!["US"]));
+
+            let served = served(&manager, context).await;
+            assert_eq!(serves(&served, "attribute-rule"), "us");
+        }
+
+        #[tokio::test]
+        async fn a_rollout_buckets_on_the_raw_identifier() {
+            let rollout = json!({
+                "version": "1",
+                "type": "string",
+                "key": "stage",
+                "name": "stage",
+                "target": { "value": { "value": { "string": "base" } } },
+                "rules": [],
+                "rollout": {
+                    "percentage": 50,
+                    "salt": "abc123",
+                    "status": "active",
+                    "target": { "value": { "value": { "string": "rollout" } } },
+                    "rules": []
+                }
+            });
+            let response: RulesResponse = serde_json::from_value(json!({
+                "version": "1",
+                "identifier_hash": marker(),
+                "flags": [rollout]
+            }))
+            .expect("payload");
+            let manager = manager_for(response);
+
+            // Buckets 49 and 80 of 100 for the salt `abc123`. Their digests land the other way
+            // (66 and 42), so bucketing on the digest would swap the two.
+            assert_eq!(crc32b("abc123:user-7") % 100, 49);
+            assert_eq!(crc32b("abc123:user-1") % 100, 80);
+            assert_eq!(crc32b(&format!("abc123:{}", digest_of("user-7"))) % 100, 66);
+            assert_eq!(crc32b(&format!("abc123:{}", digest_of("user-1"))) % 100, 42);
+
+            assert_eq!(
+                serves(&served(&manager, user("user-7")).await, "stage"),
+                "rollout"
+            );
+            assert_eq!(
+                serves(&served(&manager, user("user-1")).await, "stage"),
+                "base"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_marker_is_kept_in_the_cache_and_read_back() {
+            let cache: SharedCache = Arc::new(MemoryCache::new());
+            let first = FlagManager::new(
+                Arc::new(FakeApiClient::new(hashed_payload())),
+                cache.clone(),
+                RuleEngine,
+                HOUR,
+            );
+            served(&first, user(ALICE)).await;
+
+            let saved: Value =
+                serde_json::from_str(&cache.get(CACHE_KEY).await.expect("get").expect("an entry"))
+                    .expect("JSON");
+            assert_eq!(saved["identifier_hash"], marker());
+
+            // The API is down, so what a second manager serves is what it read from the cache.
+            let second = FlagManager::new(
+                Arc::new(FailingApiClient::default()),
+                cache,
+                RuleEngine,
+                HOUR,
+            );
+            let listed = served(&second, user(ALICE)).await;
+            assert_eq!(serves(&listed, "context-rule"), "listed");
+            assert_eq!(serves(&listed, "segment-rule"), "member");
+            let other = served(&second, user("bob@example.com")).await;
+            assert_eq!(serves(&other, "context-rule"), "base");
+        }
+
+        #[tokio::test]
+        async fn an_unusable_marker_is_kept_in_the_cache_and_still_matches_nobody() {
+            let cache: SharedCache = Arc::new(MemoryCache::new());
+            let first = FlagManager::new(
+                Arc::new(FakeApiClient::new(payload(
+                    Some(json!({ "algorithm": "sha512", "salt": SALT })),
+                    &[ALICE],
+                ))),
+                cache.clone(),
+                RuleEngine,
+                HOUR,
+            );
+            served(&first, user(ALICE)).await;
+
+            let second = FlagManager::new(
+                Arc::new(FailingApiClient::default()),
+                cache,
+                RuleEngine,
+                HOUR,
+            );
+            let served = served(&second, user(ALICE)).await;
+            assert_eq!(serves(&served, "context-rule"), "base");
+            assert_eq!(serves(&served, "negated-context"), "base");
+        }
+
+        #[tokio::test]
+        async fn rules_cached_by_an_earlier_release_are_not_read() {
+            let cache: SharedCache = Arc::new(MemoryCache::new());
+            let earlier = serde_json::to_string(&payload(None, &[ALICE])).expect("payload");
+            cache
+                .set("zenmanage_rules", earlier, HOUR)
+                .await
+                .expect("seed");
+            let api_client = ScriptedApiClient::new(vec![Some(true)]);
+            let manager = FlagManager::new(api_client.clone(), cache, RuleEngine, HOUR);
+
+            assert!(is_enabled(&manager).await);
+            assert_eq!(api_client.fetches(), 1);
+        }
+
+        /// Answers each fetch with the next payload, and the last one from then on.
+        #[derive(Debug)]
+        struct Sequence(Mutex<VecDeque<RulesResponse>>);
+
+        #[async_trait]
+        impl RulesApiClient for Sequence {
+            async fn get_rules(&self) -> Result<RulesResponse> {
+                let mut responses = self.0.lock().unwrap();
+                if responses.len() > 1 {
+                    Ok(responses.pop_front().unwrap())
+                } else {
+                    Ok(responses[0].clone())
+                }
+            }
+
+            async fn report_usage(
+                &self,
+                _key: &str,
+                _context: Option<&Context>,
+                _default_value: Option<&FlagValue>,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn a_new_payload_replaces_the_marker_with_the_flags() {
+            // First hashed, then raw, then hashed again with another salt.
+            let other_salt = "fedcba9876543210fedcba9876543210";
+            let other = json!({ "algorithm": "sha256", "salt": other_salt });
+            let responses = VecDeque::from([
+                hashed_payload(),
+                payload(None, &[ALICE]),
+                payload(Some(other), &[&digest(other_salt, ALICE)]),
+            ]);
+            let manager = FlagManager::new(
+                Arc::new(Sequence(Mutex::new(responses))),
+                Arc::new(MemoryCache::new()),
+                RuleEngine,
+                HOUR,
+            );
+            let alice = || user(ALICE);
+
+            assert_eq!(
+                serves(&served(&manager, alice()).await, "context-rule"),
+                "listed"
+            );
+
+            // A payload with no marker clears the one before it: its raw identifier matches.
+            manager.refresh_rules().await.expect("refresh");
+            assert_eq!(
+                serves(&served(&manager, alice()).await, "context-rule"),
+                "listed"
+            );
+            assert_eq!(
+                serves(
+                    &served(&manager, user(&digest_of(ALICE))).await,
+                    "context-rule"
+                ),
+                "base"
+            );
+
+            // A new salt: the digest is made with it, not with the one before.
+            manager.refresh_rules().await.expect("refresh");
+            assert_eq!(
+                serves(&served(&manager, alice()).await, "context-rule"),
+                "listed"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_single_flag_is_matched_the_same_way_as_all() {
+            let manager = manager_for(hashed_payload());
+
+            let listed = manager
+                .clone()
+                .with_context(user(ALICE))
+                .single("context-rule", Option::<FlagValue>::None)
+                .await
+                .expect("flag");
+            let other = manager
+                .with_context(user("bob@example.com"))
+                .single("context-rule", Option::<FlagValue>::None)
+                .await
+                .expect("flag");
+
+            assert_eq!(listed.as_string(), "listed");
+            assert_eq!(other.as_string(), "base");
         }
     }
 }

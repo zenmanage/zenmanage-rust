@@ -36,6 +36,8 @@ pub mod types;
 /// The SDK entry point.
 pub mod zenmanage;
 
+mod identifier_hash;
+
 #[cfg(test)]
 mod test_server;
 
@@ -49,4 +51,5 @@ pub use defaults::DefaultsCollection;
 pub use errors::{Result, ZenmanageError};
 pub use flag::{Flag, FlagValue};
 pub use flag_manager::FlagManager;
+pub use types::IdentifierHash;
 pub use zenmanage::Zenmanage;

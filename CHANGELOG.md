@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rules that list identifiers as digests are matched. A rules payload can carry an `identifier_hash` marker, `{"algorithm": "sha256", "salt": "..."}`. With it, the identifier of a context or segment rule is the lowercase hex of the SHA-256 of `salt:identifier`, and the SDK hashes the evaluating context's identifier the same way before it compares. A payload without the marker is read exactly as before. Attribute rules are not affected, and a rollout still buckets on the raw identifier. The identifier is hashed as the app gave it: no trimming and no case folding. A context with no identifier, or an empty one, matches no context or segment rule, as before. If the marker names another algorithm, or has no salt, no context or segment rule matches, `notequal` and `notin` included, and one warning is logged when the rules load. The API sends hashed rules only to SDK versions that match them, so an older version keeps getting raw identifiers. (ZEN-2254)
+- `RuleEngine::evaluate_with()` evaluates rules from a payload with a marker, and `IdentifierHash` is the marker.
+
+### Changed
+
+- The rules are cached under a new key, `zenmanage_rules_v2`, together with the marker, so an app that goes back to an older version never reads rules that list digests. The first load after the upgrade fetches the rules once more. A custom cache backend sees the new key.
+- `RulesResponse` has a new field, `identifier_hash`. This is breaking for code that builds a `RulesResponse` itself, such as a custom `RulesApiClient`: set it to `None`.
+
 ### Fixed
 
 - A flag whose value the SDK can't read is now treated as missing. A `string` flag whose value is `{"duration": "PT5S"}` made `single()` serve an empty string, and `all()` list the flag, instead of your default. Now `single()` serves your default and `all()` leaves the flag out. That also covers a value of another type and a value of the wrong shape under the flag's own type, such as an object under `string`, which used to make the whole flag unreadable. The value is checked after the rollout and the rules have chosen it, so this holds for the flag's own value, for the value of a rule that matches and for the rollout's value. Only a context that is served such a value is affected: it is not served the rule after it or the flag's own value, and every other context is served as before. A flag with an unreadable own value still serves a readable value from a matching rule or rollout. A rule with nothing in its value is skipped, where before it matched and served an empty value, and a value that isn't an object no longer makes the whole flag unreadable. The flag's key is logged at debug level. (ZEN-2729)

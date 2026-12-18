@@ -415,11 +415,80 @@ pub struct FlagData {
     pub rollout: Option<RolloutData>,
 }
 
+/// The `identifier_hash` marker of a rules payload.
+///
+/// A payload with the marker lists the identifiers of its context and segment rules as
+/// digests: the lowercase hex of the SHA-256 of `salt:identifier`. The SDK hashes the
+/// evaluating context's identifier the same way before it compares. A payload without the
+/// marker lists them as they are.
+///
+/// A marker is read as it comes. One this release can't use, because the algorithm isn't
+/// `sha256` or the salt is missing, not text or empty, is kept as it is, and then no context
+/// or segment rule matches anybody.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct IdentifierHash {
+    /// How identifiers are hashed. Only `sha256` is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    /// The text hashed in front of `:` and the identifier. It is public and not a secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub salt: Option<String>,
+}
+
+impl IdentifierHash {
+    /// A marker for SHA-256 with `salt`.
+    pub fn sha256(salt: impl Into<String>) -> Self {
+        Self {
+            algorithm: Some("sha256".to_owned()),
+            salt: Some(salt.into()),
+        }
+    }
+
+    /// The salt, when this release can match identifiers hashed this way: the algorithm is
+    /// `sha256` and the salt is text that isn't empty.
+    pub(crate) fn usable(&self) -> Option<&str> {
+        self.salt
+            .as_deref()
+            .filter(|salt| self.algorithm.as_deref() == Some("sha256") && !salt.is_empty())
+    }
+
+    /// Reads a marker without failing on one this release can't use. Anything that isn't an
+    /// object, and a field that isn't text, is read as not set.
+    fn from_value(value: &serde_json::Value) -> Self {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+
+        Self {
+            algorithm: text("algorithm"),
+            salt: text("salt"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IdentifierHash {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(Self::from_value(&serde_json::Value::deserialize(
+            deserializer,
+        )?))
+    }
+}
+
 /// Full rules response payload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RulesResponse {
     /// Payload format version.
     pub version: String,
+    /// Set when the identifiers of the rules are hashed. `None` for a payload that lists them
+    /// as they are, which includes one whose marker is `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier_hash: Option<IdentifierHash>,
     /// The flags. One that can't be read is left out.
     #[serde(deserialize_with = "deserialize_flags")]
     pub flags: Vec<FlagData>,
@@ -719,5 +788,88 @@ mod tests {
         assert!(!value(r#"{"duration": "PT5S"}"#).is_readable_as(&FlagType::String));
         assert!(!value("{}").is_readable_as(&FlagType::String));
         assert!(!value(r#"{"string": "x"}"#).is_readable_as(&FlagType::Unknown));
+    }
+    #[test]
+    fn a_payload_without_the_marker_has_none() {
+        let response: RulesResponse =
+            serde_json::from_str(r#"{"version": "1", "flags": []}"#).unwrap();
+        assert_eq!(response.identifier_hash, None);
+
+        let null: RulesResponse =
+            serde_json::from_str(r#"{"version": "1", "identifier_hash": null, "flags": []}"#)
+                .unwrap();
+        assert_eq!(null.identifier_hash, None);
+    }
+
+    #[test]
+    fn the_marker_is_read_with_unknown_fields_ignored() {
+        let response: RulesResponse = serde_json::from_str(
+            r#"{"version": "1", "flags": [], "identifier_hash":
+                {"algorithm": "sha256", "salt": "abc", "rounds": 3}}"#,
+        )
+        .unwrap();
+
+        let marker = response.identifier_hash.expect("a marker");
+        assert_eq!(marker, IdentifierHash::sha256("abc"));
+        assert_eq!(marker.usable(), Some("abc"));
+    }
+
+    #[test]
+    fn a_marker_this_release_cannot_use_is_still_a_marker() {
+        for raw in [
+            r#"{"algorithm": "md5", "salt": "abc"}"#,
+            r#"{"algorithm": "sha256"}"#,
+            r#"{"algorithm": "sha256", "salt": ""}"#,
+            r#"{"algorithm": "sha256", "salt": 7}"#,
+            r#"{"algorithm": 256, "salt": "abc"}"#,
+            r#"{}"#,
+            r#""sha256""#,
+            r#"[]"#,
+            r#"false"#,
+        ] {
+            let response: RulesResponse = serde_json::from_str(&format!(
+                r#"{{"version": "1", "flags": [], "identifier_hash": {raw}}}"#
+            ))
+            .unwrap();
+
+            let marker = response
+                .identifier_hash
+                .unwrap_or_else(|| panic!("{raw} is read as no marker"));
+            assert_eq!(marker.usable(), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn the_marker_survives_the_cache() {
+        for marker in [
+            IdentifierHash::sha256("0123456789abcdef"),
+            IdentifierHash::default(),
+            IdentifierHash {
+                algorithm: Some("md5".to_owned()),
+                salt: Some("abc".to_owned()),
+            },
+            IdentifierHash::sha256(""),
+        ] {
+            let response = RulesResponse {
+                version: "1".to_owned(),
+                identifier_hash: Some(marker),
+                flags: Vec::new(),
+            };
+
+            let written = serde_json::to_string(&response).unwrap();
+            assert_eq!(
+                serde_json::from_str::<RulesResponse>(&written).unwrap(),
+                response,
+                "{written}"
+            );
+        }
+
+        let raw = RulesResponse {
+            version: "1".to_owned(),
+            identifier_hash: None,
+            flags: Vec::new(),
+        };
+        let written = serde_json::to_value(&raw).unwrap();
+        assert!(written.get("identifier_hash").is_none(), "{written}");
     }
 }
