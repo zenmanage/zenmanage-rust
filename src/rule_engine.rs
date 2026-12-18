@@ -1,6 +1,7 @@
 use crate::{
     context::Context,
-    types::{Rule, RuleCondition, RuleContextTarget},
+    identifier_hash::Subject,
+    types::{IdentifierHash, Rule, RuleCondition, RuleContextTarget},
 };
 
 /// Evaluates flag rules against a context.
@@ -13,28 +14,55 @@ pub struct RuleEngine;
 
 impl RuleEngine {
     /// Returns the first rule that matches `context`. Rules are tried in the
-    /// order given.
+    /// order given. The identifiers the rules list are taken as they are; see
+    /// [`evaluate_with`](Self::evaluate_with) for rules that list them hashed.
     pub fn evaluate<'a>(&self, rules: &'a [Rule], context: &Context) -> Option<&'a Rule> {
-        rules.iter().find(|rule| self.evaluate_rule(rule, context))
+        self.evaluate_with(rules, context, None)
     }
 
-    fn evaluate_rule(&self, rule: &Rule, context: &Context) -> bool {
+    /// Like [`evaluate`](Self::evaluate), for rules from a payload with the given
+    /// `identifier_hash` marker.
+    ///
+    /// With a marker, the rules list the identifiers of their context and segment
+    /// conditions as digests, and the identifier of `context` is hashed the same way
+    /// before it is compared. Attribute conditions are not affected. A marker this
+    /// release can't use (an unknown algorithm, or no salt) matches nobody on a context
+    /// or segment condition, `notequal` and `notin` included.
+    pub fn evaluate_with<'a>(
+        &self,
+        rules: &'a [Rule],
+        context: &Context,
+        identifier_hash: Option<&IdentifierHash>,
+    ) -> Option<&'a Rule> {
+        let subject = Subject::new(context, identifier_hash);
+
+        rules
+            .iter()
+            .find(|rule| self.evaluate_rule(rule, context, &subject))
+    }
+
+    fn evaluate_rule(&self, rule: &Rule, context: &Context, subject: &Subject) -> bool {
         if let Some(clauses) = &rule.clauses
             && !clauses.is_empty()
         {
             return clauses
                 .iter()
-                .all(|clause| self.evaluate_clause(clause, context));
+                .all(|clause| self.evaluate_clause(clause, context, subject));
         }
 
         if let Some(criteria) = &rule.criteria {
-            return self.evaluate_clause(criteria, context);
+            return self.evaluate_clause(criteria, context, subject);
         }
 
         true
     }
 
-    fn evaluate_clause(&self, clause: &RuleCondition, context: &Context) -> bool {
+    fn evaluate_clause(
+        &self,
+        clause: &RuleCondition,
+        context: &Context,
+        subject: &Subject,
+    ) -> bool {
         let operator = normalize_operator(&clause.operator);
 
         match clause.attribute.as_str() {
@@ -47,7 +75,7 @@ impl RuleEngine {
                     return false;
                 }
 
-                evaluate_membership(selector, &operator, &targets, context)
+                evaluate_membership(selector, &operator, &targets, context, subject)
             }
             _ => self.evaluate_attribute_clause(clause, &operator, context),
         }
@@ -134,19 +162,25 @@ fn normalize_operator(operator: &str) -> String {
 /// A context condition without any target never matches. When it has targets but
 /// none of the context's type, `notequal` and `notin` match and every other
 /// operator doesn't.
+///
+/// When the payload lists identifiers as digests, `subject` holds the context's
+/// digest, which is what is compared. Whether the context has an identifier was
+/// decided on the raw one. Only `equal`, `notequal`, `in` and `notin` mean anything
+/// against digests, so every other operator fails to match there.
 fn evaluate_membership(
     selector: &str,
     operator: &str,
     targets: &[RuleContextTarget],
     context: &Context,
+    subject: &Subject,
 ) -> bool {
-    let Some(identifier) = context
-        .identifier
-        .as_deref()
-        .filter(|identifier| !identifier.is_empty())
-    else {
+    let Some(identifier) = subject.identifier() else {
         return false;
     };
+
+    if subject.is_hashed() && !matches!(operator, "equal" | "notequal" | "in" | "notin") {
+        return false;
+    }
 
     let applicable: Vec<&str> = targets
         .iter()
@@ -869,5 +903,135 @@ mod tests {
         let matched = RuleEngine.evaluate(&rules, &context).expect("a match");
 
         assert_eq!(matched.description.as_deref(), Some("country"));
+    }
+
+    const SALT: &str = "0123456789abcdef0123456789abcdef";
+
+    fn hashed(
+        context: &Context,
+        selector: &str,
+        operator: &str,
+        members: &[&str],
+        marker: &IdentifierHash,
+    ) -> bool {
+        let value = members
+            .iter()
+            .map(|identifier| json!({ "identifier": identifier, "type": "user" }))
+            .collect::<Vec<_>>();
+
+        RuleEngine
+            .evaluate_with(
+                &[rule_with_clause(selector, operator, json!(value))],
+                context,
+                Some(marker),
+            )
+            .is_some()
+    }
+
+    #[test]
+    fn rules_that_list_digests_are_matched_with_the_digest_of_the_identifier() {
+        let marker = IdentifierHash::sha256(SALT);
+        let listed = crate::identifier_hash::digest(SALT, "user-1");
+        let other = crate::identifier_hash::digest(SALT, "user-2");
+
+        for selector in ["context", "segment"] {
+            assert!(hashed(&user(), selector, "equal", &[&listed], &marker));
+            assert!(hashed(&user(), selector, "in", &[&other, &listed], &marker));
+            assert!(!hashed(&user(), selector, "notequal", &[&listed], &marker));
+            assert!(!hashed(
+                &user(),
+                selector,
+                "notin",
+                &[&other, &listed],
+                &marker
+            ));
+            assert!(!hashed(&user(), selector, "in", &[&other], &marker));
+            assert!(hashed(&user(), selector, "notin", &[&other], &marker));
+
+            // The raw identifier is not what is compared.
+            assert!(!hashed(&user(), selector, "in", &["user-1"], &marker));
+            assert!(hashed(&user(), selector, "notin", &["user-1"], &marker));
+        }
+    }
+
+    #[test]
+    fn only_equality_and_membership_mean_anything_against_digests() {
+        let marker = IdentifierHash::sha256(SALT);
+        let other = crate::identifier_hash::digest(SALT, "user-2");
+
+        for selector in ["context", "segment"] {
+            for operator in [
+                "contains",
+                "notcontains",
+                "startswith",
+                "notstartswith",
+                "endswith",
+                "notendswith",
+                "gt",
+                "lte",
+                "isnull",
+                "notnull",
+            ] {
+                assert!(
+                    !hashed(&user(), selector, operator, &[&other], &marker),
+                    "{selector} {operator}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_marker_this_release_cannot_use_matches_nobody_even_negated() {
+        for marker in [
+            IdentifierHash::default(),
+            IdentifierHash::sha256(""),
+            IdentifierHash {
+                algorithm: Some("sha1".to_owned()),
+                salt: Some(SALT.to_owned()),
+            },
+        ] {
+            let listed = crate::identifier_hash::digest(SALT, "user-1");
+
+            for selector in ["context", "segment"] {
+                for operator in ["equal", "in", "notequal", "notin"] {
+                    assert!(
+                        !hashed(&user(), selector, operator, &[&listed, "user-1"], &marker),
+                        "{selector} {operator} {marker:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attribute_rules_ignore_the_marker() {
+        let context = user_with("plan", vec!["pro"]);
+        let rule = rule_with_clause("plan", "equal", json!("pro"));
+
+        for marker in [IdentifierHash::sha256(SALT), IdentifierHash::default()] {
+            assert!(
+                RuleEngine
+                    .evaluate_with(std::slice::from_ref(&rule), &context, Some(&marker))
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn a_context_without_an_identifier_is_never_hashed() {
+        let marker = IdentifierHash::sha256(SALT);
+        // The digest of the empty string must not be a way in.
+        let empty = crate::identifier_hash::digest(SALT, "");
+
+        for context in [
+            Context::new("user"),
+            Context::single("user", "", None::<String>),
+        ] {
+            for selector in ["context", "segment"] {
+                for operator in ["in", "notin"] {
+                    assert!(!hashed(&context, selector, operator, &[&empty], &marker));
+                }
+            }
+        }
     }
 }

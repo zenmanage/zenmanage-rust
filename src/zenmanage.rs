@@ -138,7 +138,7 @@ mod tests {
             assert_eq!(server.requests().len(), 4);
         }
 
-        assert!(directory.join("zenmanage_rules.json").exists());
+        assert!(directory.join("zenmanage_rules_v2.json").exists());
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -153,7 +153,13 @@ mod tests {
 
         evaluate_twice(config).await;
 
-        assert!(cache.get("zenmanage_rules").await.expect("get").is_some());
+        assert!(
+            cache
+                .get("zenmanage_rules_v2")
+                .await
+                .expect("get")
+                .is_some()
+        );
     }
 
     #[test]
