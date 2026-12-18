@@ -284,16 +284,43 @@ where
     use serde::de::Error;
 
     let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let wrapper = raw.as_ref().and_then(|target| target.get("value"));
-    let nothing = holds_nothing(raw.as_ref())
-        || holds_nothing(wrapper)
-        || holds_nothing(wrapper.and_then(|value| value.get("value")));
 
     match raw {
-        Some(target) if !nothing => FlagTarget::deserialize(target)
+        Some(target) if !target_holds_nothing(Some(&target)) => FlagTarget::deserialize(target)
             .map(Some)
             .map_err(D::Error::custom),
         _ => Ok(None),
+    }
+}
+
+/// Whether a raw target holds nothing to serve: it is absent, `null`, `[]` or `{}`, or it has
+/// no value or an empty one.
+fn target_holds_nothing(target: Option<&serde_json::Value>) -> bool {
+    let wrapper = target.and_then(|target| target.get("value"));
+
+    holds_nothing(target)
+        || holds_nothing(wrapper)
+        || holds_nothing(wrapper.and_then(|value| value.get("value")))
+}
+
+/// Reads the rollout of a flag. A rollout whose own target holds nothing has no value to
+/// serve, so it is left out, rules and all, and the flag's own value is served as it would be
+/// with no rollout. One that holds something this release can't read is kept: a context it
+/// serves is served the flag as missing.
+fn deserialize_rollout<'de, D>(deserializer: D) -> Result<Option<RolloutData>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(rollout) if rollout.is_object() && target_holds_nothing(rollout.get("target")) => {
+            Ok(None)
+        }
+        Some(rollout) => RolloutData::deserialize(rollout)
+            .map(Some)
+            .map_err(D::Error::custom),
     }
 }
 
@@ -361,8 +388,13 @@ pub struct FlagData {
     /// The rules applied outside any rollout.
     #[serde(default, deserialize_with = "deserialize_rules")]
     pub rules: Vec<Rule>,
-    /// The active percentage rollout, if there is one.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The active percentage rollout, if there is one. A rollout with no value of its own is
+    /// left out.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_rollout",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub rollout: Option<RolloutData>,
 }
 
