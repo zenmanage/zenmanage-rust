@@ -1871,7 +1871,9 @@ mod tests {
 
         #[tokio::test]
         async fn an_unreadable_rollout_value_is_missing_inside_the_rollout_only() {
-            for wrapper in unreadable_or_empty_wrappers() {
+            // A rollout with nothing in its value is ignored instead: see
+            // `a_rollout_with_no_value_of_its_own_is_ignored_and_the_base_value_is_served`.
+            for wrapper in unreadable_wrappers() {
                 let inside = with_rollout(string_flag("odd", "base"), 100, &wrapper, vec![]);
                 let outside = with_rollout(string_flag("odd", "base"), 0, &wrapper, vec![]);
 
@@ -2250,24 +2252,126 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_readable_base_with_a_rollout_that_has_no_value_is_still_dropped() {
+        async fn a_rollout_with_no_value_of_its_own_is_ignored_and_the_base_value_is_served() {
             let (inside, outside) = identifiers();
+            let nothing = [
+                json!([]),
+                json!({}),
+                json!(null),
+                json!({"value": null}),
+                json!({"value": []}),
+                json!({"value": {}}),
+                json!({"value": {"value": {}}}),
+                json!({"value": {"value": null}}),
+            ];
+
+            for target in nothing {
+                let mut flag = with_rollout(
+                    string_flag("odd", "base"),
+                    100,
+                    &json!({"string": "rolled-out"}),
+                    vec![rule(1, "US", &json!({"string": "rollout-us"}))],
+                );
+                flag["rollout"]["target"] = target.clone();
+                let payload = vec![flag, string_flag("healthy", "on")];
+
+                for manager in both_sources(response(payload)).await {
+                    for id in [&inside, &outside] {
+                        let manager = manager.clone().with_context(identified(id, "US"));
+
+                        assert_eq!(served(&manager, "odd").await, "base", "{target} {id}");
+                        assert_eq!(keys(&manager).await, ["odd", "healthy"], "{target} {id}");
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_rollout_value_that_is_there_but_malformed_is_not_ignored() {
+            let (inside, _) = identifiers();
+            let malformed = [
+                json!("unexpected"),
+                json!(["unexpected"]),
+                json!({"value": "unexpected"}),
+                json!({"value": ["unexpected"]}),
+                json!({"value": {"value": "unexpected"}}),
+                json!({"value": {"value": ["unexpected"]}}),
+            ];
+
+            for target in malformed {
+                let mut flag = with_rollout(
+                    string_flag("odd", "base"),
+                    100,
+                    &json!({"string": "rolled-out"}),
+                    vec![],
+                );
+                flag["rollout"]["target"] = target.clone();
+                let payload = vec![flag, string_flag("healthy", "on")];
+
+                for manager in both_sources(response(payload)).await {
+                    let manager = manager.with_context(identified(&inside, "US"));
+
+                    assert_eq!(served(&manager, "odd").await, "fallback", "{target}");
+                    assert_eq!(keys(&manager).await, ["healthy"], "{target}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_rollout_with_no_target_at_all_is_ignored_too() {
+            let (inside, _) = identifiers();
             let mut flag = with_rollout(
                 string_flag("odd", "base"),
-                50,
+                100,
                 &json!({"string": "rolled-out"}),
                 vec![],
             );
-            flag["rollout"]["target"] = json!([]);
+            flag["rollout"].as_object_mut().unwrap().remove("target");
+
+            for manager in both_sources(response(vec![flag])).await {
+                let manager = manager.with_context(identified(&inside, "US"));
+
+                assert_eq!(served(&manager, "odd").await, "base");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_rollout_value_still_makes_the_flag_missing_inside_the_rollout() {
+            let (inside, outside) = identifiers();
+            let flag = with_rollout(
+                string_flag("odd", "base"),
+                50,
+                &json!({"duration": "PT5S"}),
+                vec![],
+            );
             let payload = vec![flag, string_flag("healthy", "on")];
 
             for manager in both_sources(response(payload)).await {
-                for id in [&inside, &outside] {
-                    let manager = manager.clone().with_context(identified(id, "US"));
+                let inside = manager.clone().with_context(identified(&inside, "US"));
+                let outside = manager.clone().with_context(identified(&outside, "US"));
 
-                    assert_eq!(served(&manager, "odd").await, "fallback", "{id}");
-                    assert_eq!(keys(&manager).await, ["healthy"], "{id}");
-                }
+                assert_eq!(served(&inside, "odd").await, "fallback");
+                assert_eq!(keys(&inside).await, ["healthy"]);
+                assert_eq!(served(&outside, "odd").await, "base");
+                assert_eq!(keys(&outside).await, ["odd", "healthy"]);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_flag_with_no_value_and_a_rollout_with_no_value_is_still_dropped() {
+            let (inside, _) = identifiers();
+            let payload = vec![
+                rollout_only(&json!([]), 100, vec![]),
+                string_flag("healthy", "on"),
+            ];
+            let mut payload = payload;
+            payload[0]["rollout"]["target"] = json!([]);
+
+            for manager in both_sources(response(payload)).await {
+                let manager = manager.with_context(identified(&inside, "US"));
+
+                assert_eq!(served(&manager, "new-flag").await, "fallback");
+                assert_eq!(keys(&manager).await, ["healthy"]);
             }
         }
 
