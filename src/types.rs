@@ -303,6 +303,21 @@ fn target_holds_nothing(target: Option<&serde_json::Value>) -> bool {
         || holds_nothing(wrapper.and_then(|value| value.get("value")))
 }
 
+/// Like [`target_holds_nothing`], but a value that is there and isn't an object, such as a
+/// string, is not nothing: it is one this release can't read.
+fn rollout_target_holds_nothing(target: Option<&serde_json::Value>) -> bool {
+    if holds_nothing(target) {
+        return true;
+    }
+    let Some(serde_json::Value::Object(fields)) = target else {
+        return false;
+    };
+    let wrapper = fields.get("value");
+
+    holds_nothing(wrapper)
+        || matches!(wrapper, Some(serde_json::Value::Object(inner)) if holds_nothing(inner.get("value")))
+}
+
 /// Reads the rollout of a flag. A rollout whose own target holds nothing has no value to
 /// serve, so it is left out, rules and all, and the flag's own value is served as it would be
 /// with no rollout. One that holds something this release can't read is kept: a context it
@@ -315,7 +330,9 @@ where
 
     match Option::<serde_json::Value>::deserialize(deserializer)? {
         None => Ok(None),
-        Some(rollout) if rollout.is_object() && target_holds_nothing(rollout.get("target")) => {
+        Some(rollout)
+            if rollout.is_object() && rollout_target_holds_nothing(rollout.get("target")) =>
+        {
             Ok(None)
         }
         Some(rollout) => RolloutData::deserialize(rollout)

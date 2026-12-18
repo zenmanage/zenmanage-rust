@@ -2287,6 +2287,37 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_rollout_value_that_is_there_but_malformed_is_not_ignored() {
+            let (inside, _) = identifiers();
+            let malformed = [
+                json!("unexpected"),
+                json!(["unexpected"]),
+                json!({"value": "unexpected"}),
+                json!({"value": ["unexpected"]}),
+                json!({"value": {"value": "unexpected"}}),
+                json!({"value": {"value": ["unexpected"]}}),
+            ];
+
+            for target in malformed {
+                let mut flag = with_rollout(
+                    string_flag("odd", "base"),
+                    100,
+                    &json!({"string": "rolled-out"}),
+                    vec![],
+                );
+                flag["rollout"]["target"] = target.clone();
+                let payload = vec![flag, string_flag("healthy", "on")];
+
+                for manager in both_sources(response(payload)).await {
+                    let manager = manager.with_context(identified(&inside, "US"));
+
+                    assert_eq!(served(&manager, "odd").await, "fallback", "{target}");
+                    assert_eq!(keys(&manager).await, ["healthy"], "{target}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn a_rollout_with_no_target_at_all_is_ignored_too() {
             let (inside, _) = identifiers();
             let mut flag = with_rollout(
