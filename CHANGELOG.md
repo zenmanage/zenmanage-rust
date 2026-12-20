@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-20
+
 ### Added
 
 - Rules that list identifiers as digests are matched. A rules payload can carry an `identifier_hash` marker, `{"algorithm": "sha256", "salt": "..."}`. With it, the identifier of a context or segment rule is the lowercase hex of the SHA-256 of `salt:identifier`, and the SDK hashes the evaluating context's identifier the same way before it compares. A payload without the marker is read exactly as before. Attribute rules are not affected, and a rollout still buckets on the raw identifier. The identifier is hashed as the app gave it: no trimming and no case folding. A context with no identifier, or an empty one, matches no context or segment rule, as before. If the marker names another algorithm, or has no salt, no context or segment rule matches, `notequal` and `notin` included, and one warning is logged when the rules load. The API sends hashed rules only to SDK versions that match them, so an older version keeps getting raw identifiers. (ZEN-2254)
