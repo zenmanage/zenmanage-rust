@@ -25,7 +25,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-llvm-cov
 
@@ -76,5 +76,9 @@ jobs:
           toolchain: '1.88.0'
 
       # Keep in step with `rust-version` in Cargo.toml.
+      # tokio 1.55 takes parking_lot 0.13, which needs Rust 1.95, when actix-web is enabled.
+      # The crate has no lockfile, so hold tokio at the last version that builds on 1.88.
       - name: Check the minimum supported Rust version
-        run: cargo +1.88.0 check --all-features --all-targets
+        run: |
+          cargo update tokio --precise 1.54.2
+          cargo +1.88.0 check --all-features --all-targets
