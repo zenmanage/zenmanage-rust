@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-27
+
+### Changed
+
+- Updated the `sha2` dependency from 0.10 to 0.11. The SDK uses it only internally, to match hashed identifiers, so there are no API changes and the minimum Rust version is still 1.88.
+- Updated the `taiki-e/install-action` action (2.90.19 to 2.91.3) that CI uses, and the CI check on Rust 1.88 now uses `tokio` 1.54.2. With the `actix` feature, `tokio` 1.55 brings in `parking_lot` 0.13, which needs Rust 1.95. If you build with `actix` on an older Rust, run `cargo update tokio --precise 1.54.2`.
+
 ## [2.0.0] - 2026-12-20
 
 ### Added
