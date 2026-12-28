@@ -1,8 +1,12 @@
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,6 +25,16 @@ use super::{CacheBackend, CacheFuture};
 #[derive(Clone, Debug)]
 pub struct FileSystemCache {
     directory: PathBuf,
+    writes: Arc<Writes>,
+}
+
+/// Keeps the writes of a cache and its clones in the order they were asked for. A write goes on
+/// after its caller has given up, so without this a slow one could replace a newer value.
+#[derive(Debug, Default)]
+struct Writes {
+    asked: AtomicU64,
+    /// The number of the last write that reached each file.
+    done: Mutex<HashMap<PathBuf, u64>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,6 +76,7 @@ impl FileSystemCache {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
+            writes: Arc::default(),
         }
     }
 
@@ -121,38 +136,49 @@ impl CacheBackend for FileSystemCache {
             })?;
 
             // In one piece, so that a caller that is dropped meanwhile leaves no unfinished file.
-            tokio::task::spawn_blocking(move || write(&file_path, encoded.as_bytes()))
-                .await
-                .map_err(|error| {
-                    ZenmanageError::Cache(format!("the cache file wasn't written: {error}"))
-                })??;
+            let writes = self.writes.clone();
+            let number = writes.asked.fetch_add(1, Ordering::Relaxed) + 1;
+            tokio::task::spawn_blocking(move || {
+                writes.write(number, &file_path, encoded.as_bytes())
+            })
+            .await
+            .map_err(|error| {
+                ZenmanageError::Cache(format!("the cache file wasn't written: {error}"))
+            })??;
             Ok(())
         })
     }
 }
 
-fn write(path: &Path, content: &[u8]) -> io::Result<()> {
-    if let Some(directory) = path.parent() {
-        fs::create_dir_all(directory)?;
-    }
+impl Writes {
+    /// Puts a new file in the place of the old one, if there is one. Does nothing when a write
+    /// that was asked for later got there first.
+    fn write(&self, number: u64, path: &Path, content: &[u8]) -> io::Result<()> {
+        if let Some(directory) = path.parent() {
+            fs::create_dir_all(directory)?;
+        }
 
-    match replace(path, content) {
-        // Rust 1.88 has no file locks to keep readers out. The checksum shows them a mix.
-        Err(error) if is_denied(&error) => fs::write(path, content),
-        result => result,
-    }
-}
+        let new_path = unfinished_path(path);
+        let created = create_like(path, &new_path).and_then(|mut file| file.write_all(content));
+        // Only now, so that a write that is stuck doesn't hold up the others.
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        if done.get(path).is_some_and(|last| *last > number) {
+            let _ = fs::remove_file(&new_path);
+            return Ok(());
+        }
 
-/// Puts a new file in the place of the old one, if there is one.
-fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
-    let new_path = unfinished_path(path);
-    let result = create_like(path, &new_path)
-        .and_then(|mut file| file.write_all(content))
-        .and_then(|()| fs::rename(&new_path, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&new_path);
+        let result = created.and_then(|()| fs::rename(&new_path, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&new_path);
+        }
+        match result {
+            // Rust 1.88 has no file locks to keep readers out. The checksum shows them a mix.
+            Err(error) if is_denied(&error) => fs::write(path, content)?,
+            result => result?,
+        }
+        done.insert(path.to_owned(), number);
+        Ok(())
     }
-    result
 }
 
 /// A name in the same directory that no other write uses. Processes in containers can have the
@@ -214,10 +240,7 @@ fn is_denied(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::*;
 
@@ -227,7 +250,7 @@ mod tests {
     impl TestDirectory {
         fn new() -> Self {
             Self(unfinished_path(
-                &std::env::temp_dir().join("zenmanage-rust-cache-test"),
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-file-cache"),
             ))
         }
 
@@ -320,6 +343,23 @@ mod tests {
             fs::write(&path, damaged).unwrap();
             assert!(cache.get("rules").await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_was_held_up_does_not_replace_a_newer_value() {
+        let directory = TestDirectory::new();
+        let cache = directory.cache();
+        let path = cache.file_path("rules");
+        let late = cache.writes.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        // A clone, as each has to know of the others' writes.
+        set(&cache.clone(), "new", LONG).await;
+
+        cache.writes.write(late, &path, b"old").expect("write");
+
+        assert_eq!(get(&cache).await, Some("new".to_owned()));
+        assert_eq!(directory.names(), ["rules.json"]);
+        set(&cache, "newer", LONG).await;
+        assert_eq!(get(&cache).await, Some("newer".to_owned()));
     }
 
     /// Reads while another thread writes, and returns how many reads got each value.

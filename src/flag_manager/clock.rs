@@ -80,7 +80,10 @@ impl Due {
     pub(super) fn after(time: Duration, now: Moment) -> Self {
         Self {
             monotonic: now.monotonic.checked_add(time),
-            unix_ms: now.unix_ms.checked_add(millis(time)),
+            // Rounded up, or less than a millisecond would be no time at all.
+            unix_ms: u64::try_from(time.as_nanos().div_ceil(1_000_000))
+                .ok()
+                .and_then(|time| now.unix_ms.checked_add(time)),
             earliest_unix_ms: now.unix_ms.saturating_sub(millis(CLOCK_TOLERANCE)),
         }
     }

@@ -1453,6 +1453,20 @@ async fn with_a_ttl_of_zero_every_evaluation_reloads_while_that_works() {
 }
 
 #[tokio::test]
+async fn a_ttl_of_less_than_a_millisecond_is_not_zero() {
+    let setup = Setup::with_ttl(Duration::from_micros(500));
+    setup.api.act(Act::Fail);
+    for _ in 0..3 {
+        assert_eq!(served(&setup.manager).await, DEFAULT);
+    }
+    assert_eq!(setup.api.requests(), 1);
+
+    setup.clock.advance(Duration::from_micros(500));
+    assert_eq!(served(&setup.manager).await, DEFAULT);
+    assert_eq!(setup.api.requests(), 2);
+}
+
+#[tokio::test]
 async fn very_large_ttls_do_not_overflow() {
     for ttl in [
         Duration::MAX,
