@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `all()` no longer returns an error when the rules have never been loaded and can't be, for example because the API is down or the key is wrong. It now returns your `DefaultsCollection` as flags, in key order, or an empty list if you have none, and logs a warning with the reason. Before, it returned the error, while `single()` already used your default. Nothing changes once rules are loaded or cached: `all()` lists the flags in them, without adding defaults for others. It still returns a `Result`, so your code compiles as it is. (ZEN-2561)
+
+  **Check this before upgrading** if your code handles the error from `all()`, for example to log it, to retry or to stop at startup. That code no longer runs, and an empty list can now mean that the rules couldn't be loaded. Call `refresh_rules()` for this instead: it fetches the rules from the API and still returns the error, with the HTTP status if there is one.
+- With a `RulesApiClient` of your own, one flag with a rollout percentage above 100 no longer makes `all()` return an error. That flag is left out and a warning is logged with its key. The SDK's own client already holds the percentage to 0 to 100.
+
 ## [2.1.0] - 2026-12-27
 
 ### Changed

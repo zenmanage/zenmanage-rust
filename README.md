@@ -176,7 +176,9 @@ for flag in sdk.flags().all().await? {
 # }
 ```
 
-`all()` evaluates every flag for the manager's context. It returns an error if the rules have never loaded, and it doesn't report usage.
+`all()` evaluates every flag for the manager's context. It lists the flags Zenmanage has, without adding defaults for others, and it doesn't report usage.
+
+If the rules have never loaded and can't be loaded, `all()` logs a warning and returns your `DefaultsCollection` in key order, or an empty list if you have none. It doesn't return an error. To find out whether the rules load, and why not, see [Errors and logging](#errors-and-logging).
 
 ## Caching and refreshing
 
@@ -227,6 +229,17 @@ sdk.flags().flush_usage().await;
 ## Errors and logging
 
 Methods return `zenmanage::Result`, with `ZenmanageError` saying what failed. Requests that fail to connect, time out or get a 5xx response are tried three times.
+
+When the rules can't be loaded, `single` and `all` log a warning with the reason and use your defaults instead of returning the error. To check that the rules load, for example when your application starts, call `refresh_rules`. It fetches them from the API and returns the error if that fails:
+
+```rust,no_run
+# use zenmanage::Zenmanage;
+# async fn example(sdk: &Zenmanage) {
+if let Err(error) = sdk.flags().refresh_rules().await {
+    eprintln!("Zenmanage rules could not be loaded: {error}");
+}
+# }
+```
 
 The SDK logs through the [`log`](https://docs.rs/log) crate. Add a logger such as `env_logger` to see its warnings.
 

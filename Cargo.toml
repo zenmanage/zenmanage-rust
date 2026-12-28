@@ -37,7 +37,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["fs", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 
 [[example]]
 name = "actix_integration"
