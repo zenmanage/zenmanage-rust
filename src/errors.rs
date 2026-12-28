@@ -42,5 +42,61 @@ pub enum ZenmanageError {
     Io(#[from] std::io::Error),
 }
 
+impl ZenmanageError {
+    /// The same error once more, for another caller that waited for the same load. The errors of
+    /// other crates can't be cloned, so theirs keep only the message.
+    pub(crate) fn duplicate(&self) -> Self {
+        match self {
+            Self::Configuration(message) => Self::Configuration(message.clone()),
+            Self::Evaluation(message) => Self::Evaluation(message.clone()),
+            Self::FetchRules {
+                message,
+                status_code,
+            } => Self::FetchRules {
+                message: message.clone(),
+                status_code: *status_code,
+            },
+            Self::InvalidRules(message) => Self::InvalidRules(message.clone()),
+            Self::Cache(message) => Self::Cache(message.clone()),
+            Self::Network(message) => Self::Network(message.clone()),
+            Self::Serialization(error) => {
+                Self::Serialization(<serde_json::Error as serde::de::Error>::custom(error))
+            }
+            Self::Io(error) => Self::Io(std::io::Error::new(error.kind(), error.to_string())),
+        }
+    }
+}
+
 /// The result type returned by the SDK.
 pub type Result<T> = std::result::Result<T, ZenmanageError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_duplicate_says_the_same() {
+        let text = || "why".to_owned();
+        for error in [
+            ZenmanageError::Configuration(text()),
+            ZenmanageError::Evaluation(text()),
+            ZenmanageError::FetchRules {
+                message: text(),
+                status_code: Some(503),
+            },
+            ZenmanageError::InvalidRules(text()),
+            ZenmanageError::Cache(text()),
+            ZenmanageError::Network(text()),
+            serde_json::from_str::<u8>("[1").unwrap_err().into(),
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "why").into(),
+        ] {
+            let duplicate = error.duplicate();
+
+            assert_eq!(duplicate.to_string(), error.to_string());
+            assert_eq!(
+                std::mem::discriminant(&duplicate),
+                std::mem::discriminant(&error)
+            );
+        }
+    }
+}

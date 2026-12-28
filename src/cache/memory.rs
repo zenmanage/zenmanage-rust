@@ -29,6 +29,7 @@ impl CacheBackend for MemoryCache {
         Box::pin(async move {
             let mut store = self.store.write().await;
 
+            // Removed under the lock it was checked under, so never a value set since.
             let expired = store
                 .get(key)
                 .and_then(|entry| entry.expires_at)
@@ -76,5 +77,23 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(7)).await;
         assert_eq!(cache.get("rules").await.expect("get"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_never_removes_a_value_that_was_just_set() {
+        let cache = MemoryCache::new();
+        for round in 0..2_000 {
+            let set = |value: &str, ttl| cache.set("rules", value.to_owned(), ttl);
+            set("old", Duration::ZERO).await.expect("set");
+            let reader = tokio::spawn({
+                let cache = cache.clone();
+                async move { cache.get("rules").await }
+            });
+            set("new", Duration::from_secs(30)).await.expect("set");
+            reader.await.expect("reader").expect("get");
+
+            let value = cache.get("rules").await.expect("get");
+            assert_eq!(value.as_deref(), Some("new"), "round {round}");
+        }
     }
 }
