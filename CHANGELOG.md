@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rules are loaded again on time after the machine has slept. Before, the TTL could stand still during the sleep. (ZEN-1766)
 - A cache or logger that panics, or a cache that never answers, no longer breaks an evaluation or stops later loads. The SDK gives each cache call 10 seconds. (ZEN-1766)
 - A cache or `RulesApiClient` that evaluates a flag as a part of a load no longer hangs. It gets the old rules or your default, and `refresh_rules()` returns an error there. (ZEN-1766)
-- A process that reads the file system cache while another one writes it no longer gets half a file, and a full disk no longer costs the value that was there. This needs a directory in which the SDK may create files. Elsewhere it still writes in place, and a new checksum shows a reader a file that mixes two values. (ZEN-1766)
+- A process that reads the file system cache while another one writes it no longer gets half a file, and a full disk no longer costs the value that was there. This needs a directory in which the SDK may create files. Elsewhere it still writes in place. A new checksum shows a reader a file that mixes two values, and a write that fails puts the old value back. (ZEN-1766)
+- The error for a rules request that can't connect or times out names only the host, not the full address. Whoever has the address of a rules file can read it, and this error can end up in your logs or, through `single()`, in front of your users. (ZEN-1766)
 
 ### Changed
 

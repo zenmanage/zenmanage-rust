@@ -173,12 +173,26 @@ impl Writes {
         }
         match result {
             // Rust 1.88 has no file locks to keep readers out. The checksum shows them a mix.
-            Err(error) if is_denied(&error) => fs::write(path, content)?,
+            Err(error) if is_denied(&error) => write_over(path, |path| fs::write(path, content))?,
             result => result?,
         }
         done.insert(path.to_owned(), number);
         Ok(())
     }
+}
+
+/// Writes to a file in place, and puts the old content back if that fails, for example because
+/// the disk is full.
+fn write_over(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    let old = fs::read(path);
+    let result = write(path);
+    if result.is_err()
+        && let Ok(old) = old
+    {
+        // If this fails too, the next read finds a damaged file, which is a cache miss.
+        let _ = fs::write(path, old);
+    }
+    result
 }
 
 /// A name in the same directory that no other write uses. Processes in containers can have the
@@ -441,6 +455,21 @@ mod tests {
 
         // With no file yet there is nothing to write over.
         assert!(cache.set("other", "x".to_owned(), LONG).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_in_place_keeps_the_old_value() {
+        let directory = TestDirectory::new();
+        let cache = directory.cache();
+        set(&cache, "first", LONG).await;
+
+        let result = write_over(&directory.0.join("rules.json"), |path| {
+            fs::write(path, r#"{"value":"sec"#)?;
+            Err(io::ErrorKind::StorageFull.into())
+        });
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(get(&cache).await, Some("first".to_owned()));
     }
 
     /// The start of one file and the end of the other, wherever a read is cut.
