@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-28
+
 ### Fixed
 
 - `all()` no longer returns an error when the rules have never been loaded and can't be, for example because the API is down or the key is wrong. It now returns your `DefaultsCollection` as flags, in key order, or an empty list if you have none. Before, it returned the error, while `single()` already used your default. Nothing changes once rules are loaded or cached: `all()` lists the flags in them, without adding defaults for others. It still returns a `Result`, so your code compiles as it is. (ZEN-2561)
