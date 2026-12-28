@@ -168,17 +168,34 @@ impl FlagManager {
     /// Every flag in the environment, evaluated for the current context.
     /// Doesn't report usage.
     ///
+    /// When the rules have never been loaded and can't be, the failure is
+    /// logged as a warning and the result is what the [`DefaultsCollection`]
+    /// holds, in key order, or nothing without one. So an empty list can also
+    /// mean that the rules couldn't be loaded. To find out, and why, call
+    /// [`refresh_rules`](Self::refresh_rules), which returns the error.
+    ///
+    /// With rules loaded, only the flags in them are listed. A default for a
+    /// flag they don't have isn't added.
+    ///
     /// # Errors
     ///
-    /// Fails when the rules have never been loaded and can't be.
+    /// Doesn't fail. It returns a [`Result`] so that code written for earlier
+    /// versions, where a failed load was an error, still compiles.
     pub async fn all(&self) -> Result<Vec<Flag>> {
+        let Some(rules) = self.rules_or_log().await else {
+            return Ok(self.default_flags());
+        };
+
         let mut flags = Vec::new();
 
-        let rules = self.rules().await?;
-
-        for flag in rules.flags.iter().cloned() {
-            if let Some(evaluated) = self.evaluate_flag(flag, rules.identifier_hash.as_deref())? {
-                flags.push(evaluated);
+        for flag in rules.flags.iter() {
+            match self.evaluate_flag(flag.clone(), rules.identifier_hash.as_deref()) {
+                Ok(evaluated) => flags.extend(evaluated),
+                // One flag must not take the others down with it.
+                Err(error) => log::warn!(
+                    "zenmanage: leaving flag \"{}\" out, it couldn't be evaluated: {error}",
+                    flag.key()
+                ),
             }
         }
 
@@ -199,14 +216,8 @@ impl FlagManager {
         key: &str,
         default_value: Option<impl Into<FlagValue>>,
     ) -> Result<Flag> {
-        // `all()` and `refresh_rules()` surface a load failure; this falls
-        // through to the defaults instead.
-        let rules = self.rules().await.unwrap_or_else(|error| {
-            log::warn!(
-                "zenmanage: failed to load rules, falling back to configured defaults: {error}"
-            );
-            RuleSet::default()
-        });
+        // Without rules every flag is missing, so it falls through to the defaults.
+        let rules = self.rules_or_log().await.unwrap_or_default();
 
         let effective_default = default_value
             .map(Into::into)
@@ -270,6 +281,30 @@ impl FlagManager {
         {
             log::debug!("zenmanage: usage report for \"{key}\" failed: {error}");
         }
+    }
+
+    /// The current rules for an evaluation, which serves the defaults when there are none.
+    /// The error is logged here: only `refresh_rules()` returns it.
+    async fn rules_or_log(&self) -> Option<RuleSet> {
+        self.rules()
+            .await
+            .inspect_err(|error| {
+                log::warn!(
+                    "zenmanage: failed to load rules, falling back to configured defaults: {error}"
+                );
+            })
+            .ok()
+    }
+
+    /// The defaults collection as flags, in key order because the collection has none.
+    fn default_flags(&self) -> Vec<Flag> {
+        let mut flags: Vec<Flag> = self
+            .defaults
+            .iter()
+            .map(|(key, value)| Flag::from_default(key, value.clone()))
+            .collect();
+        flags.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+        flags
     }
 
     /// The current rules, loading or reloading them if needed.
@@ -511,7 +546,7 @@ impl FlagManager {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Mutex, Once};
 
     use async_trait::async_trait;
 
@@ -520,7 +555,9 @@ mod tests {
         cache::{CacheBackend, CacheFuture, filesystem::FileSystemCache, memory::MemoryCache},
         context::{Attribute, Context},
         rule_engine::RuleEngine,
-        types::{FlagData, FlagTarget, FlagType, PrimitiveValue, RuleValue, RulesResponse},
+        types::{
+            FlagData, FlagTarget, FlagType, PrimitiveValue, RolloutData, RuleValue, RulesResponse,
+        },
     };
 
     use super::*;
@@ -604,6 +641,45 @@ mod tests {
             });
             Ok(())
         }
+    }
+
+    /// Keeps what the SDK logs. A process has one logger, so every test shares it.
+    struct CaptureLogger(Mutex<Vec<String>>);
+
+    static LOGGER: CaptureLogger = CaptureLogger(Mutex::new(Vec::new()));
+
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}: {}", record.level(), record.args()));
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn capture_logs() {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&LOGGER).expect("no other test installs a logger");
+            log::set_max_level(log::LevelFilter::Debug);
+        });
+    }
+
+    /// The lines logged since [`capture_logs`] that hold `text`. Other tests log at the same
+    /// time, so `text` must be something only the calling test logs.
+    fn logged(text: &str) -> Vec<String> {
+        let lines = LOGGER.0.lock().unwrap();
+        lines
+            .iter()
+            .filter(|line| line.contains(text))
+            .cloned()
+            .collect()
     }
 
     fn flag(key: &str, enabled: bool) -> FlagData {
@@ -1278,7 +1354,8 @@ mod tests {
 
         let (first, second) = tokio::join!(manager.all(), manager.all());
 
-        assert!(first.is_err() && second.is_err());
+        assert_eq!(first.expect("first"), []);
+        assert_eq!(second.expect("second"), []);
         assert_eq!(api_client.fetches(), 1);
         assert!(is_enabled(&manager).await);
         assert_eq!(api_client.fetches(), 2);
@@ -1692,8 +1769,8 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_rules_still_surfaces_its_own_failure() {
-        // Explicit refreshes must keep surfacing their own failure — only
-        // single()'s implicit load falls back silently to defaults.
+        // Explicit refreshes must keep surfacing their own failure: only the
+        // implicit load of single() and all() falls back to the defaults.
         let api_client = Arc::new(FailingApiClient::default());
 
         let manager = FlagManager::new(
@@ -1706,12 +1783,444 @@ mod tests {
         assert!(manager.refresh_rules().await.is_err());
     }
 
+    /// The rules have never been loaded and can't be: `all()` serves the defaults collection, or
+    /// nothing without one, and doesn't return the error.
+    mod failed_first_load {
+        use std::collections::HashMap;
+
+        use serde_json::json;
+        use tokio::task::JoinSet;
+
+        use crate::{
+            Zenmanage,
+            config::ConfigBuilder,
+            test_server::{Reply, TestServer},
+        };
+
+        use super::*;
+
+        type Listed = (String, FlagType, FlagValue);
+
+        /// A default of every type in key order, with the values that are easily taken for none.
+        fn every_default() -> Vec<Listed> {
+            [
+                ("array", FlagType::Json, json!([1, {"a": null}]).into()),
+                ("empty-array", FlagType::Json, json!([]).into()),
+                ("empty-object", FlagType::Json, json!({}).into()),
+                ("empty-string", FlagType::String, "".into()),
+                ("null", FlagType::Json, json!(null).into()),
+                ("number", FlagType::Number, 42.5.into()),
+                ("object", FlagType::Json, json!({"mode": "dark"}).into()),
+                ("off", FlagType::Boolean, false.into()),
+                ("on", FlagType::Boolean, true.into()),
+                ("string", FlagType::String, "fallback".into()),
+                ("zero", FlagType::Number, 0.into()),
+            ]
+            .map(|(key, flag_type, value)| (key.to_owned(), flag_type, value))
+            .into()
+        }
+
+        fn collection(defaults: &[Listed]) -> DefaultsCollection {
+            defaults
+                .iter()
+                .fold(DefaultsCollection::new(), |collection, (key, _, value)| {
+                    collection.set(key, value.clone())
+                })
+        }
+
+        /// What `all()` lists, which must not be an error.
+        async fn listed(manager: &FlagManager) -> Vec<Listed> {
+            manager
+                .all()
+                .await
+                .expect("all() returned an error")
+                .iter()
+                .map(|flag| {
+                    (
+                        flag.key().to_owned(),
+                        flag.flag_type().clone(),
+                        flag.value(),
+                    )
+                })
+                .collect()
+        }
+
+        fn boolean(key: &str, value: bool) -> Listed {
+            (key.to_owned(), FlagType::Boolean, value.into())
+        }
+
+        fn sdk(endpoint: &str) -> Zenmanage {
+            let config = ConfigBuilder::create()
+                .with_environment_token("srv_test")
+                .with_api_endpoint(endpoint)
+                .build()
+                .expect("config");
+            Zenmanage::new(config).expect("sdk")
+        }
+
+        /// Reads flags through an API that fails, as an app does, and returns the error that
+        /// `refresh_rules()` gives for it.
+        async fn assert_defaults_served(endpoint: &str) -> ZenmanageError {
+            let flags = sdk(endpoint).flags();
+            let with_defaults = flags.clone().with_defaults(collection(&every_default()));
+
+            assert_eq!(listed(&with_defaults).await, every_default());
+            assert_eq!(listed(&flags).await, []);
+
+            let inline = with_defaults
+                .single("string", Some("inline"))
+                .await
+                .expect("the inline default");
+            assert_eq!(inline.as_string(), "inline");
+            let collected = with_defaults
+                .single("string", None::<&str>)
+                .await
+                .expect("the default of the collection");
+            assert_eq!(collected.as_string(), "fallback");
+            let missing = flags.single("string", None::<&str>).await.unwrap_err();
+            assert_eq!(
+                missing.to_string(),
+                "evaluation error: flag not found: string"
+            );
+
+            flags.refresh_rules().await.unwrap_err()
+        }
+
+        fn status_of(error: &ZenmanageError) -> Option<u16> {
+            match error {
+                ZenmanageError::FetchRules { status_code, .. } => *status_code,
+                other => panic!("not a failed request: {other:?}"),
+            }
+        }
+
+        /// Answers the metadata request, then the rules request with `rules`.
+        async fn server_with_rules(rules: Reply) -> TestServer {
+            TestServer::start(move |base, _, request| {
+                if request.starts_with("GET /v1/flag-json ") {
+                    Reply::Status(
+                        200,
+                        format!(r#"{{"data":{{"cdn":"{base}","path":"/rules.json"}}}}"#),
+                    )
+                } else {
+                    rules.clone()
+                }
+            })
+            .await
+        }
+
+        #[tokio::test]
+        async fn connection_error() {
+            // Nothing listens on port 1, so the connection is refused.
+            let refused = "http://127.0.0.1:1";
+            let dropped = TestServer::start(|_, _, _| Reply::Drop).await;
+
+            for endpoint in [refused, &dropped.url] {
+                assert_eq!(status_of(&assert_defaults_served(endpoint).await), None);
+            }
+        }
+
+        // With the clock paused, each wait for the server is over at once.
+        #[tokio::test(start_paused = true)]
+        async fn timeout() {
+            let server = TestServer::start(|_, _, _| Reply::Slow(HOUR)).await;
+            let flags = sdk(&server.url).flags();
+
+            let started = tokio::time::Instant::now();
+            assert_eq!(listed(&flags).await, []);
+            // Three attempts of ten seconds: nothing but the timeout ended them.
+            assert!(started.elapsed() >= Duration::from_secs(30));
+
+            assert_eq!(status_of(&assert_defaults_served(&server.url).await), None);
+        }
+
+        /// One `all()` makes `attempts` requests while the API answers `status`.
+        async fn assert_status_served(status: u16, attempts: usize) {
+            let server =
+                TestServer::start(move |_, _, _| Reply::Status(status, String::new())).await;
+
+            assert_eq!(listed(&sdk(&server.url).flags()).await, []);
+            assert_eq!(server.requests().len(), attempts, "status {status}");
+
+            let error = assert_defaults_served(&server.url).await;
+            assert_eq!(status_of(&error), Some(status));
+        }
+
+        #[tokio::test]
+        async fn error_status_after_its_retries() {
+            tokio::join!(assert_status_served(500, 3), assert_status_served(429, 3));
+        }
+
+        #[tokio::test]
+        async fn rejected_request() {
+            for status in [401, 403, 404] {
+                assert_status_served(status, 1).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn rules_file_that_cannot_be_fetched() {
+            for status in [403, 404, 500] {
+                let server = server_with_rules(Reply::Status(status, String::new())).await;
+
+                let error = assert_defaults_served(&server.url).await;
+
+                assert_eq!(status_of(&error), Some(status));
+            }
+        }
+
+        #[tokio::test]
+        async fn body_that_is_not_a_rules_file() {
+            for body in [
+                "",
+                "<html>Sign in to the network</html>",
+                "null",
+                "[]",
+                "{}",
+                r#"{"error":"unavailable"}"#,
+                r#"{"version":"1"}"#,
+                r#"{"flags":[]}"#,
+                r#"{"version":"1","flags":[{"version":"1","type":"bool"#,
+            ] {
+                let metadata =
+                    TestServer::start(move |_, _, _| Reply::Status(200, body.to_owned())).await;
+                let rules = server_with_rules(Reply::Status(200, body.to_owned())).await;
+
+                for server in [&metadata, &rules] {
+                    let error = assert_defaults_served(&server.url).await;
+                    assert!(
+                        matches!(error, ZenmanageError::InvalidRules(_)),
+                        "{body}: {error:?}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn all_serves_each_default_as_single_does() {
+            let manager = manager(ScriptedApiClient::new(vec![None]), HOUR)
+                .with_defaults(collection(&every_default()));
+
+            let all = manager.all().await.expect("all");
+
+            assert_eq!(all.len(), every_default().len());
+            for flag in all {
+                let single = manager.single(flag.key(), None::<bool>).await;
+                assert_eq!(flag, single.expect("single"));
+            }
+        }
+
+        #[tokio::test]
+        async fn defaults_are_listed_in_key_order() {
+            let keys: Vec<String> = (0..50).map(|number| format!("flag-{number:02}")).collect();
+            let defaults: HashMap<String, FlagValue> = keys
+                .iter()
+                .rev()
+                .map(|key| (key.clone(), true.into()))
+                .collect();
+            let manager = manager(ScriptedApiClient::new(vec![None]), HOUR)
+                .with_defaults(DefaultsCollection::from_map(defaults));
+
+            let served: Vec<String> = listed(&manager)
+                .await
+                .into_iter()
+                .map(|(key, ..)| key)
+                .collect();
+
+            assert_eq!(served, keys);
+        }
+
+        #[tokio::test]
+        async fn all_reports_no_usage() {
+            let api_client = ScriptedApiClient::new(vec![None]);
+            let manager = manager(api_client.clone(), HOUR)
+                .with_context(Context::single("user", "user-1", None::<String>))
+                .with_defaults(collection(&every_default()));
+
+            assert_eq!(listed(&manager).await, every_default());
+            manager.flush_usage().await;
+
+            assert!(api_client.reports.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn all_logs_why_the_load_failed() {
+            capture_logs();
+            // A status of this test's own tells its lines from the other tests'.
+            let server = TestServer::start(|_, _, _| Reply::Status(418, String::new())).await;
+            let flags = sdk(&server.url).flags();
+
+            assert_eq!(listed(&flags).await, []);
+
+            assert_eq!(
+                logged("status 418"),
+                [
+                    "WARN: zenmanage: failed to load rules, falling back to configured defaults: \
+                  failed to fetch rules: metadata request failed with status 418"
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn simultaneous_calls_all_get_their_defaults() {
+            let api_client = ScriptedApiClient::slow(vec![None], Duration::from_millis(50));
+            let plain = manager(api_client.clone(), HOUR);
+            let with_defaults = plain.clone().with_defaults(collection(&every_default()));
+
+            let mut calls = JoinSet::new();
+            for _ in 0..5 {
+                let manager = plain.clone();
+                calls.spawn(async move { assert_eq!(listed(&manager).await, []) });
+                let manager = with_defaults.clone();
+                calls.spawn(async move { assert_eq!(listed(&manager).await, every_default()) });
+                let manager = with_defaults.clone();
+                calls.spawn(async move {
+                    let flag = manager.single("off", None::<bool>).await.expect("single");
+                    assert_eq!(flag.value(), false.into());
+                });
+            }
+
+            // Panics when a call did.
+            let finished = tokio::time::timeout(Duration::from_secs(10), calls.join_all()).await;
+            assert_eq!(finished.expect("a call never returned").len(), 15);
+            assert_eq!(api_client.fetches(), 1);
+        }
+
+        #[tokio::test]
+        async fn every_manager_serves_its_own_defaults() {
+            let plain = manager(ScriptedApiClient::new(vec![None]), HOUR);
+            let context = Context::single("user", "user-1", None::<String>);
+            let first = plain
+                .clone()
+                .with_defaults(DefaultsCollection::new().set("a", true));
+            let scoped = first.clone().with_context(context.clone());
+            let second = scoped
+                .clone()
+                .with_defaults(DefaultsCollection::new().set("b", false));
+
+            for _ in 0..2 {
+                assert_eq!(listed(&first).await, [boolean("a", true)]);
+                assert_eq!(listed(&scoped).await, [boolean("a", true)]);
+                assert_eq!(listed(&second).await, [boolean("b", false)]);
+                assert_eq!(listed(&second.clone()).await, [boolean("b", false)]);
+                assert_eq!(listed(&plain).await, []);
+                assert_eq!(
+                    listed(&plain.clone().with_context(context.clone())).await,
+                    []
+                );
+            }
+        }
+
+        /// Defaults that would show if they were served next to, or instead of, the rules.
+        fn telltale_defaults(live: bool) -> DefaultsCollection {
+            DefaultsCollection::new()
+                .set("new-dashboard", !live)
+                .set("not-in-the-rules", true)
+        }
+
+        #[tokio::test]
+        async fn all_serves_live_values_once_a_load_works() {
+            for refresh in [false, true] {
+                let api_client = ScriptedApiClient::new(vec![None, Some(true)]);
+                let manager =
+                    manager(api_client.clone(), HOUR).with_defaults(telltale_defaults(true));
+                let scoped =
+                    manager
+                        .clone()
+                        .with_context(Context::single("user", "user-1", None::<String>));
+
+                assert_eq!(
+                    listed(&manager).await,
+                    [
+                        boolean("new-dashboard", false),
+                        boolean("not-in-the-rules", true)
+                    ]
+                );
+                if refresh {
+                    manager.refresh_rules().await.expect("refresh");
+                }
+
+                assert_eq!(listed(&manager).await, [boolean("new-dashboard", true)]);
+                assert_eq!(listed(&scoped).await, [boolean("new-dashboard", true)]);
+                assert_eq!(api_client.fetches(), 2);
+            }
+        }
+
+        #[tokio::test]
+        async fn rules_that_are_held_are_served_instead_of_the_defaults() {
+            // In memory: within the TTL, then past it with a reload that fails.
+            let api_client = ScriptedApiClient::new(vec![Some(true), None]);
+            let in_memory = manager(api_client.clone(), SHORT * 10);
+            let in_memory = in_memory.with_defaults(telltale_defaults(true));
+            assert_eq!(listed(&in_memory).await, [boolean("new-dashboard", true)]);
+            assert!(in_memory.refresh_rules().await.is_err());
+            assert_eq!(listed(&in_memory).await, [boolean("new-dashboard", true)]);
+            assert_eq!(api_client.fetches(), 2);
+            tokio::time::sleep(SHORT * 11).await;
+            assert_eq!(listed(&in_memory).await, [boolean("new-dashboard", true)]);
+            assert_eq!(api_client.fetches(), 3);
+
+            // In the cache, for a manager whose own first load fails.
+            for (age, fetches) in [(HOUR / 2, 0), (HOUR * 2, 1)] {
+                let api_client = ScriptedApiClient::new(vec![None]);
+                let cached =
+                    FlagManager::new(api_client.clone(), cache_aged(age).await, RuleEngine, HOUR)
+                        .with_defaults(telltale_defaults(false));
+
+                assert_eq!(listed(&cached).await, [boolean("new-dashboard", false)]);
+                assert_eq!(api_client.fetches(), fetches);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_broken_cache_does_not_hide_the_defaults() {
+            let api_client = ScriptedApiClient::new(vec![None]);
+            let manager = FlagManager::new(api_client, Arc::new(BrokenCache), RuleEngine, HOUR)
+                .with_defaults(collection(&every_default()));
+
+            assert_eq!(listed(&manager).await, every_default());
+        }
+    }
+
+    /// Only a `RulesApiClient` other than the SDK's can give a flag like this: a percentage that
+    /// is read from JSON is held to 0 to 100.
+    #[tokio::test]
+    async fn a_flag_that_cannot_be_evaluated_does_not_fail_all() {
+        capture_logs();
+        let mut broken = flag("broken-rollout", true);
+        broken.rollout = broken.target.clone().map(|target| RolloutData {
+            target,
+            rules: Vec::new(),
+            percentage: 101,
+            salt: "salt".to_owned(),
+            status: "active".to_owned(),
+        });
+        let api_client = Arc::new(FakeApiClient::new(RulesResponse {
+            version: "1".to_owned(),
+            identifier_hash: None,
+            flags: vec![flag("first", true), broken, flag("last", false)],
+        }));
+        let manager = FlagManager::new(api_client, Arc::new(MemoryCache::new()), RuleEngine, HOUR)
+            .with_defaults(DefaultsCollection::new().set("broken-rollout", true));
+
+        let all = manager.all().await.expect("all() returned an error");
+
+        let keys: Vec<&str> = all.iter().map(Flag::key).collect();
+        assert_eq!(keys, ["first", "last"]);
+        assert_eq!(
+            logged("broken-rollout"),
+            [
+                "WARN: zenmanage: leaving flag \"broken-rollout\" out, it couldn't be evaluated: \
+              evaluation error: percentage must be between 0 and 100"
+            ]
+        );
+        // As before: this error is about the flag, not about loading the rules.
+        assert!(manager.single("broken-rollout", Some(true)).await.is_err());
+    }
+
     /// A flag of a known type whose chosen value this release can't read is missing: `single()`
     /// serves the default and `all()` leaves it out for a context that is served such a value, and
     /// every other context is served as before.
     mod unreadable_value {
-        use std::sync::{Once, OnceLock};
-
         use serde_json::{Value, json};
 
         use super::*;
@@ -2077,33 +2586,9 @@ mod tests {
             }
         }
 
-        struct CaptureLogger;
-
-        static LOGGED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-
-        impl log::Log for CaptureLogger {
-            fn enabled(&self, _metadata: &log::Metadata) -> bool {
-                true
-            }
-
-            fn log(&self, record: &log::Record) {
-                LOGGED
-                    .get_or_init(Mutex::default)
-                    .lock()
-                    .unwrap()
-                    .push(format!("{}: {}", record.level(), record.args()));
-            }
-
-            fn flush(&self) {}
-        }
-
         #[tokio::test]
         async fn an_unreadable_value_is_logged_at_debug_level_with_the_flag_key() {
-            static INSTALL: Once = Once::new();
-            INSTALL.call_once(|| {
-                log::set_logger(&CaptureLogger).expect("no other test installs a logger");
-                log::set_max_level(log::LevelFilter::Debug);
-            });
+            capture_logs();
             let (manager, _) = manager(response(vec![flag_json(
                 "logged-odd-flag",
                 "string",
@@ -2112,14 +2597,7 @@ mod tests {
 
             served(&manager, "logged-odd-flag").await;
 
-            let lines: Vec<String> = LOGGED
-                .get_or_init(Mutex::default)
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|line| line.contains("logged-odd-flag"))
-                .cloned()
-                .collect();
+            let lines = logged("logged-odd-flag");
             assert_eq!(lines.len(), 1, "{lines:?}");
             assert!(lines[0].starts_with("DEBUG"), "{lines:?}");
         }
