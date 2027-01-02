@@ -132,7 +132,7 @@ let flag = sdk
 # }
 ```
 
-If the rules can't be loaded, `single` logs a warning and uses your default, so an outage doesn't turn into a failed request. Give every flag a default.
+If the rules can't be loaded, `single` uses your default, so an outage doesn't turn into a failed request. Give every flag a default. Without one, the error says why the rules failed to load.
 
 ## Flag values
 
@@ -176,11 +176,15 @@ for flag in sdk.flags().all().await? {
 # }
 ```
 
-`all()` evaluates every flag for the manager's context. It returns an error if the rules have never loaded, and it doesn't report usage.
+`all()` evaluates every flag for the manager's context. It lists the flags Zenmanage has, without adding defaults for others, and it doesn't report usage.
+
+If the rules have never loaded and can't be loaded, `all()` returns your `DefaultsCollection` in key order, or an empty list if you have none. It doesn't return an error. To find out whether the rules load, and why not, see [Errors and logging](#errors-and-logging).
 
 ## Caching and refreshing
 
-Rules are loaded the first time you need them and used for the cache TTL (one hour by default), counted from when they were fetched, even if they come from a shared cache. The next read after that reloads them. If the reload fails, the SDK keeps using the rules it has and tries again within 30 seconds. The cache keeps the rules for 30 days past the TTL. With a cache that survives a restart, such as the file system cache, an app that restarts while the API is down loads the rules it last saved instead of falling back to defaults. The default in-memory cache is empty after a restart, so it has nothing to fall back to.
+The first evaluation loads the rules, and the first one after the cache TTL (one hour by default) loads them again. Rules that come from a cache are used for the rest of their TTL.
+
+The call that starts a load waits until it is done. During a reload, all other calls use the old rules and don't wait. There is never more than one load at a time. A manager and every clone of it share the rules, so one load or refresh serves them all.
 
 To pick up a change right away:
 
@@ -191,6 +195,8 @@ sdk.flags().refresh_rules().await?;
 # Ok(())
 # }
 ```
+
+`refresh_rules` always asks the API, with a request made after you called it. If a load is in progress, it waits for that one first. Calls that wait at the same time share one request.
 
 Choose where the rules are cached:
 
@@ -207,7 +213,27 @@ let config = ConfigBuilder::create()
 # }
 ```
 
-Use a separate cache directory for each environment. To cache somewhere else, such as Redis, implement `CacheBackend` and pass it to `with_cache`. A cache that fails is logged and skipped; the SDK fetches from the API instead.
+Use a separate cache directory for each environment. To cache somewhere else, such as Redis, implement `CacheBackend` and pass it to `with_cache`.
+
+### When the API can't be reached
+
+- Flags keep the values they had. If there are no rules yet, `single` uses your default and `all` returns your `DefaultsCollection`.
+- After a failed load, no evaluation asks the API again for 30 seconds, or for the cache TTL if that is shorter. With a TTL of 0 it is 30 seconds. `refresh_rules` doesn't wait. If it fails, flags keep the rules they had, and the 30 seconds start again.
+- Each failed load logs one warning, with the reason and whether the old rules or your defaults are used.
+- An app that restarts uses the rules it last saved, even if they are older than the cache TTL. The API is still asked first. This needs a cache that survives a restart, such as the file system cache. The default in-memory cache is empty after a restart.
+- The call that tries again waits for the result. If the API accepts connections but never answers, that takes about 30 seconds: three tries of 10 seconds.
+
+A load is a part of the call that started it. If you drop that call before it ends, for example with `tokio::time::timeout`, the load stops. That isn't a failed load: nothing is logged, there is no wait, and the next call, or one that was waiting, starts another. So give a time limit enough room for the rules to load, or call `refresh_rules` when your app starts.
+
+### What the cache keeps
+
+The cache keeps the rules for 30 days past the TTL, and a `CacheBackend` of your own gets that longer time as the `ttl` of `set`. It doesn't have to check how old the rules are: the entry says when the API was asked for them, in the field `fetched_at_ms`. An entry without that field, such as one you put there yourself, counts as new.
+
+When several processes share a cache, a slow load in one of them doesn't put older rules back over newer ones that another has saved. The SDK checks just before it saves, without a lock, so two that save at the same moment can still end with the older rules until the next load. The times come from each server's clock, so keep those in step.
+
+A cache that fails, panics or takes longer than 10 seconds doesn't break an evaluation. The SDK logs a warning and goes on without it. It can't stop one that blocks its thread, so give a synchronous client a time limit of its own.
+
+A `CacheBackend` or `RulesApiClient` that evaluates a flag as a part of a load gets the old rules or your default, and `refresh_rules` returns an error there. The SDK recognizes this only in the same task, so don't wait for a spawned task that uses the SDK.
 
 ## Usage reporting
 
@@ -227,6 +253,19 @@ sdk.flags().flush_usage().await;
 ## Errors and logging
 
 Methods return `zenmanage::Result`, with `ZenmanageError` saying what failed. Requests that fail to connect, time out or get a 5xx response are tried three times.
+
+When the rules can't be loaded, `single` and `all` use the old rules or your defaults instead of returning the error, and the SDK logs one warning for each failed load. To check that the rules load, for example when your application starts, call `refresh_rules`. It fetches them from the API and returns the error if that fails:
+
+```rust,no_run
+# use zenmanage::Zenmanage;
+# async fn example(sdk: &Zenmanage) {
+if let Err(error) = sdk.flags().refresh_rules().await {
+    eprintln!("Zenmanage rules could not be loaded: {error}");
+}
+# }
+```
+
+After an error here, flags use your defaults for up to 30 seconds before the SDK tries again.
 
 The SDK logs through the [`log`](https://docs.rs/log) crate. Add a logger such as `env_logger` to see its warnings.
 

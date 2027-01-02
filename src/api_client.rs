@@ -186,7 +186,16 @@ impl ApiClient {
     }
 
     async fn send_once(request: reqwest::RequestBuilder) -> Result<(StatusCode, Vec<u8>)> {
-        let network = |error: reqwest::Error| ZenmanageError::Network(error.to_string());
+        let network = |error: reqwest::Error| {
+            // Only the host: whoever has the address of a rules file can read it, and an app can
+            // show this message to its users.
+            let host = error
+                .url()
+                .and_then(Url::host_str)
+                .map(|host| format!(" (host: {host})"))
+                .unwrap_or_default();
+            ZenmanageError::Network(format!("{}{host}", error.without_url()))
+        };
         let response = request.send().await.map_err(network)?;
         let status = response.status();
         let body = response.bytes().await.map_err(network)?;
@@ -441,6 +450,22 @@ mod tests {
             client.url(&["v1", "flags", "a/b ?", "usage"]).as_str(),
             "https://example.test/proxy/v1/flags/a%2Fb%20%3F/usage"
         );
+    }
+
+    #[tokio::test]
+    async fn a_network_error_names_the_host_but_not_the_rules_file() {
+        // Nothing listens on port 1.
+        let server = TestServer::start(|_, _, _| {
+            ok(r#"{"data":{"cdn":"http://127.0.0.1:1/","path":"/private-part/rules.json"}}"#)
+        })
+        .await;
+
+        let error = client(&server.url).get_rules().await.unwrap_err();
+
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(text.contains("(host: 127.0.0.1)"), "{text}");
+            assert!(!text.contains("private-part"), "{text}");
+        }
     }
 
     #[tokio::test]
